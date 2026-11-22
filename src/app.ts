@@ -1,4 +1,6 @@
 import Fastify, { type FastifyInstance } from "fastify";
+import { AccountError, type AccountService } from "./accounts.js";
+import { registerAccountRoutes } from "./account-routes.js";
 import { createApiKeyGuard } from "./auth.js";
 import type { Config } from "./config.js";
 import { ModuleError, resolveModule } from "./modules.js";
@@ -10,6 +12,7 @@ export interface AppDependencies {
   config: Config;
   openlist: OpenListApi;
   sha256: Sha256Service;
+  accounts: AccountService;
 }
 
 interface ModuleQuery {
@@ -17,7 +20,7 @@ interface ModuleQuery {
 }
 
 export async function buildApp(dependencies: AppDependencies): Promise<FastifyInstance> {
-  const { config, openlist, sha256 } = dependencies;
+  const { config, openlist, sha256, accounts } = dependencies;
   const app = Fastify({
     logger: {
       level: process.env.LOG_LEVEL ?? "info",
@@ -33,6 +36,8 @@ export async function buildApp(dependencies: AppDependencies): Promise<FastifyIn
   const guard = createApiKeyGuard(config.apiKey);
 
   app.get("/healthz", async () => ({ status: "ok" }));
+
+  registerAccountRoutes(app, accounts);
 
   app.get("/api/download", { preHandler: guard }, async (request, reply) => {
     reply.header("Cache-Control", "no-store");
@@ -115,6 +120,20 @@ export async function buildApp(dependencies: AppDependencies): Promise<FastifyIn
     if (error instanceof HashComputationError) {
       request.log.error({ err: error }, "SHA256 computation failed");
       return reply.code(502).send({ error: "hash_failed", message: error.message });
+    }
+    if (error instanceof AccountError) {
+      return reply
+        .code(error.statusCode)
+        .send({ error: error.code, message: error.message, ...error.details });
+    }
+    const errorCode = (error as { code?: unknown } | null)?.code;
+    if (errorCode === "FST_ERR_CTP_BODY_TOO_LARGE") {
+      return reply.code(413).send({ error: "body_too_large", message: "request body is too large" });
+    }
+    if (errorCode === "FST_ERR_CTP_INVALID_JSON_BODY") {
+      return reply
+        .code(400)
+        .send({ error: "invalid_json", message: "request body is not valid JSON" });
     }
 
     request.log.error({ err: error }, "unhandled request error");

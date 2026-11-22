@@ -1,5 +1,6 @@
 import path from "node:path";
 import { normalizeOpenlistPath } from "./paths.js";
+import { isValidEmail, normalizeEmail } from "./validation.js";
 
 export interface OpenListConfig {
   baseUrl: string;
@@ -12,11 +13,18 @@ export interface OpenListConfig {
   publicUrl?: string;
 }
 
+export interface AccountsConfig {
+  dbPath: string;
+  adminEmails: ReadonlySet<string>;
+  tokenTtlDays: number;
+}
+
 export interface Config {
   port: number;
   host: string;
   apiKey: string;
   openlist: OpenListConfig;
+  accounts: AccountsConfig;
   hashCachePath: string;
   sha256Concurrency: number;
 }
@@ -49,6 +57,20 @@ function httpUrl(raw: string, name: string): string {
   return raw.replace(/\/+$/, "");
 }
 
+function parseAdminEmails(raw: string | undefined): ReadonlySet<string> {
+  const emails = new Set<string>();
+  if (!raw) return emails;
+  for (const part of raw.split(",")) {
+    const email = part.trim();
+    if (email === "") continue;
+    if (!isValidEmail(email)) {
+      throw new Error(`ADMIN_EMAILS contains an invalid email address: ${email}`);
+    }
+    emails.add(normalizeEmail(email));
+  }
+  return emails;
+}
+
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
   const apiKey = required(env, "API_KEY");
   if (apiKey.length < 32) throw new Error("API_KEY must be at least 32 characters");
@@ -76,6 +98,11 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
       localRoot: path.resolve(env.OPENLIST_LOCAL_ROOT?.trim() || "/home/user000/openlist"),
       timeoutMs: positiveInteger(env.OPENLIST_TIMEOUT_MS, 15_000, "OPENLIST_TIMEOUT_MS"),
       publicUrl: publicUrlRaw ? httpUrl(publicUrlRaw, "OPENLIST_PUBLIC_URL") : undefined,
+    },
+    accounts: {
+      dbPath: path.resolve(env.ACCOUNT_DB_PATH?.trim() || "./data/accounts.db"),
+      adminEmails: parseAdminEmails(env.ADMIN_EMAILS),
+      tokenTtlDays: positiveInteger(env.ACCOUNT_TOKEN_TTL_DAYS, 30, "ACCOUNT_TOKEN_TTL_DAYS"),
     },
     hashCachePath: path.resolve(env.HASH_CACHE_PATH?.trim() || "./data/hash-cache.json"),
     sha256Concurrency: positiveInteger(env.SHA256_CONCURRENCY, 2, "SHA256_CONCURRENCY"),

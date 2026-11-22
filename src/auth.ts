@@ -13,13 +13,7 @@ export function createApiKeyGuard(apiKey: string) {
     if (typeof header === "string") candidate = header;
     else if (Array.isArray(header)) candidate = header[0];
 
-    if (!candidate) {
-      const authorization = request.headers.authorization;
-      if (typeof authorization === "string") {
-        const match = /^Bearer\s+(.+)$/i.exec(authorization.trim());
-        candidate = match?.[1]?.trim();
-      }
-    }
+    if (!candidate) candidate = parseBearerToken(request.headers.authorization);
 
     if (!candidate || !safeEqual(candidate, expected)) {
       await reply
@@ -28,6 +22,12 @@ export function createApiKeyGuard(apiKey: string) {
         .send({ error: "unauthorized", message: "missing or invalid API key" });
     }
   };
+}
+
+export function parseBearerToken(value: string | string[] | undefined): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const match = /^Bearer\s+(.+)$/i.exec(value.trim());
+  return match?.[1]?.trim();
 }
 
 function safeEqual(candidate: string, expected: Buffer): boolean {

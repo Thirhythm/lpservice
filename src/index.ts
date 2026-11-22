@@ -1,3 +1,4 @@
+import { AccountService } from "./accounts.js";
 import { buildApp } from "./app.js";
 import { loadConfig } from "./config.js";
 import { HashCache } from "./hash.js";
@@ -25,7 +26,13 @@ const sha256 = new Sha256Service({
   concurrency: config.sha256Concurrency,
 });
 
-const app = await buildApp({ config, openlist, sha256 });
+const accounts = new AccountService({
+  dbPath: config.accounts.dbPath,
+  adminEmails: config.accounts.adminEmails,
+  tokenTtlDays: config.accounts.tokenTtlDays,
+});
+
+const app = await buildApp({ config, openlist, sha256, accounts });
 
 async function shutdown(signal: string): Promise<void> {
   app.log.info({ signal }, "shutting down");
@@ -38,6 +45,11 @@ async function shutdown(signal: string): Promise<void> {
     await cache.save();
   } catch (error) {
     app.log.error({ err: error }, "failed to save SHA256 cache");
+  }
+  try {
+    accounts.close();
+  } catch (error) {
+    app.log.error({ err: error }, "failed to close account database");
   }
   process.exit(0);
 }

@@ -6,7 +6,10 @@
 - 本地存储挂载在 OpenList 根路径 `/`，磁盘目录为 `/home/user000/openlist`。
 - 当前仅开放模块 `sympathy`，对应 OpenList 路径 `/SongPackages/Sympathy`。
 - 只扫描模块目录下的顶层文件，不递归子目录。
-- 鉴权使用单个 API Key，支持 `X-API-Key` 和 `Authorization: Bearer`。
+- 下载与 SHA256 接口使用单个 API Key，支持 `X-API-Key` 和 `Authorization: Bearer`。
+- 账户接口支持邮箱注册、用户名/邮箱 + 密码登录、JSON 配置同步和权限组。
+- 权限组为 `admin`（管理员）、`reviewer`（审核员）、`user`（普通用户）；管理员由 `ADMIN_EMAILS` 指定。
+- 账户数据使用 Node.js 内置 SQLite 持久化，要求 Node.js >= 22.13。
 
 ## 目录
 
@@ -25,7 +28,7 @@
 
 ## 快速开始
 
-要求 Node.js >= 20.11。
+要求 Node.js >= 22.13。
 
 ```bash
 npm ci
@@ -94,6 +97,9 @@ curl http://127.0.0.1:3000/healthz
 | `OPENLIST_TIMEOUT_MS` | 否 | `15000` | 单次调用 OpenList 的超时时间 |
 | `HASH_CACHE_PATH` | 否 | `./data/hash-cache.json` | SHA256 缓存文件路径 |
 | `SHA256_CONCURRENCY` | 否 | `2` | 本地计算 SHA256 的并发数 |
+| `ACCOUNT_DB_PATH` | 否 | `./data/accounts.db` | 账户 SQLite 数据库路径 |
+| `ADMIN_EMAILS` | 否 | 空 | 逗号分隔的邮箱列表；这些邮箱注册时自动成为 `admin` |
+| `ACCOUNT_TOKEN_TTL_DAYS` | 否 | `30` | 登录 token 有效期（天），每次使用自动顺延 |
 
 ### 获取 OpenList 全局 API Token
 
@@ -150,7 +156,19 @@ OPENLIST_LOCAL_ROOT=/home/user000/openlist
 
 ## 鉴权
 
-除 `/healthz` 外，所有接口都需要 API Key。任选一种方式：
+服务有两套互不影响的身份：
+
+| 接口 | 鉴权方式 |
+| --- | --- |
+| `/api/download`、`/api/sha256` | API Key |
+| `/api/account/*` | 登录后获得的账户 token |
+| `/healthz` | 无需鉴权 |
+
+账户 token 不能用于下载接口，API Key 也不能用于账户接口。
+
+### API Key
+
+`/api/download` 和 `/api/sha256` 任选一种方式：
 
 ```http
 X-API-Key: <API_KEY>
@@ -171,6 +189,19 @@ Content-Type: application/json
   "message": "missing or invalid API key"
 }
 ```
+
+### 账户 token
+
+注册或登录成功后返回 `token`，后续请求放在 Authorization 头：
+
+```http
+Authorization: Bearer <token>
+```
+
+- token 由服务端生成，数据库只保存其 SHA-256。
+- 默认有效期 30 天，每次使用自动顺延；无操作超过期限后失效。
+- 登出会立即撤销当前 token。
+- 账户接口失败统一返回 `401 unauthorized`。
 
 服务日志默认会对 `authorization` 和 `x-api-key` 请求头做脱敏。
 
@@ -258,6 +289,148 @@ curl -H "X-API-Key: $API_KEY" \
 
 该接口返回该目录全部顶层文件的 SHA256。任意一个文件计算失败时，整个请求返回 502，不会返回部分结果，避免客户端拿到不完整的校验清单。
 
+### 账户注册
+
+```http
+POST /api/account/register
+Content-Type: application/json
+
+{
+  "username": "alice",
+  "email": "alice@example.com",
+  "password": "password123"
+}
+```
+
+规则：
+
+- `username`：3-32 位字母、数字或下划线，唯一（不区分大小写）。
+- `email`：唯一（不区分大小写），仅校验格式，不发送验证邮件。
+- `password`：8-256 位。
+- 邮箱出现在 `ADMIN_EMAILS` 中时角色为 `admin`，否则为 `user`。
+- 注册后直接可用，无需审核。
+
+返回 `201`，同时签发登录 token：
+
+```json
+{
+  "token": "...",
+  "expiresAt": "2026-12-22T12:00:00.000Z",
+  "user": {
+    "id": "5f0c...",
+    "username": "alice",
+    "email": "alice@example.com",
+    "role": "user",
+    "status": "active",
+    "createdAt": "2026-11-22T12:00:00.000Z",
+    "updatedAt": "2026-11-22T12:00:00.000Z"
+  }
+}
+```
+
+### 登录
+
+```http
+POST /api/account/login
+Content-Type: application/json
+
+{
+  "identifier": "alice",
+  "password": "password123"
+}
+```
+
+`identifier` 可以是用户名或邮箱。账号不存在和密码错误统一返回 `401 invalid_credentials`。成功响应与注册相同。
+
+### 当前账户
+
+```http
+GET /api/account/me
+Authorization: Bearer <token>
+```
+
+```json
+{
+  "user": {
+    "id": "5f0c...",
+    "username": "alice",
+    "email": "alice@example.com",
+    "role": "user",
+    "status": "active",
+    "createdAt": "2026-11-22T12:00:00.000Z",
+    "updatedAt": "2026-11-22T12:00:00.000Z"
+  }
+}
+```
+
+### 登出
+
+```http
+POST /api/account/logout
+Authorization: Bearer <token>
+```
+
+返回 `{"ok":true}`，当前 token 立即失效。
+
+### 读取配置
+
+```http
+GET /api/account/config
+Authorization: Bearer <token>
+```
+
+未保存过配置时返回：
+
+```json
+{"version":0,"config":null,"updatedAt":null}
+```
+
+### 保存配置
+
+```http
+PUT /api/account/config
+Authorization: Bearer <token>
+Content-Type: application/json
+
+{
+  "version": 1,
+  "config": {
+    "theme": "dark",
+    "modules": ["sympathy"]
+  }
+}
+```
+
+- `config` 可以是任意 JSON 值，序列化后不得超过 1 MiB。
+- `version` 必须等于当前版本，首次保存传 `0`。
+- 保存成功后版本号加一，返回 `{ "version", "config", "updatedAt" }`。
+- 版本不匹配返回 `409 version_conflict`，响应中的 `version` 字段是服务端当前版本，客户端应合并后重试。
+
+示例：
+
+```bash
+TOKEN="<登录返回的 token>"
+
+curl -H "Authorization: Bearer $TOKEN" \
+  http://127.0.0.1:3000/api/account/config
+
+curl -X PUT \
+  -H "Authorization: Bearer $TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"version":0,"config":{"theme":"dark"}}' \
+  http://127.0.0.1:3000/api/account/config
+```
+
+### 权限组
+
+| 角色 | 说明 |
+| --- | --- |
+| `admin` | 管理员，注册邮箱在 `ADMIN_EMAILS` 中时自动获得 |
+| `reviewer` | 审核员，为后续后台面板预留 |
+| `user` | 普通用户，默认角色 |
+
+当前版本只存储角色，尚未开放管理接口；后续后台面板可基于该字段做权限控制。
+
 ### 健康检查
 
 ```http
@@ -284,8 +457,16 @@ GET /healthz
 | HTTP 状态 | `error` | 说明 |
 | --- | --- | --- |
 | 400 | `invalid_module` | `module` 缺失或不在白名单 |
-| 401 | `unauthorized` | API Key 缺失或错误 |
+| 400 | `invalid_input` / `invalid_username` / `invalid_email` / `invalid_password` | 注册或登录参数不合法 |
+| 400 | `invalid_version` / `invalid_config` | 配置版本缺失或 `config` 缺失 |
+| 400 | `invalid_json` | 请求体不是合法 JSON |
+| 401 | `unauthorized` | API Key 或账户 token 缺失、错误或已过期 |
+| 401 | `invalid_credentials` | 用户名/邮箱或密码错误 |
+| 403 | `account_disabled` | 账户已被禁用 |
 | 404 | `not_found` | 模块目录在 OpenList 中不存在 |
+| 409 | `account_exists` | 用户名或邮箱已被注册 |
+| 409 | `version_conflict` | 配置版本不匹配，响应包含当前 `version` |
+| 413 | `config_too_large` / `body_too_large` | 配置超过 1 MiB 或请求体过大 |
 | 502 | `openlist_error` | OpenList 不可达、登录失败或接口返回错误 |
 | 502 | `hash_failed` | `hash_info` 缺失且本地文件无法读取或大小发生变化 |
 | 500 | `internal_error` | 服务内部错误 |
@@ -387,7 +568,7 @@ systemctl reload nginx
 - HTTPS 证书路径，并启用 `listen 443 ssl http2`
 - 如果使用非默认端口或地址，调整 `proxy_pass`
 
-Nginx 示例只允许 `GET` 访问 `/api/`，并为 SHA256 首次计算保留了较长的超时时间。
+Nginx 示例只允许 `GET`、`POST`、`PUT` 访问 `/api/`，并为 SHA256 首次计算保留了较长的超时时间。
 
 ### 5. 验证
 
@@ -429,7 +610,7 @@ sudo dnf install -y nodejs
 4. 验证：
 
 ```bash
-node -v    # 需要 >= 20.11，推荐 22.x LTS
+node -v    # 需要 >= 22.13，推荐 22.x LTS 或 24 LTS
 npm -v
 which node
 ```
@@ -482,6 +663,16 @@ systemctl restart lpserver
 ```
 
 3. 通知所有客户端更新 Key。
+
+### 备份账户数据库
+
+账户数据保存在 `ACCOUNT_DB_PATH`（默认 `/opt/lpserver/data/accounts.db`）。SQLite 使用 WAL 模式，复制前建议先停止服务：
+
+```bash
+systemctl stop lpserver
+cp /opt/lpserver/data/accounts.db* /path/to/backup/
+systemctl start lpserver
+```
 
 ### 清空 SHA256 缓存
 
@@ -544,6 +735,9 @@ npm run dev         # 开发模式，自动重载
 - OpenList 登录、Token 过期重登、分页
 - `/d/` 链接编码与 sign
 - API Key 鉴权
+- 账户注册、用户名/邮箱登录、登出和 token 失效
+- `ADMIN_EMAILS` 管理员角色
+- 配置版本冲突、大小限制和鉴权
 - 模块白名单
 - SHA256 的 `hash_info` 优先、本地兜底、缓存复用
 - 目录映射与路径安全
@@ -638,6 +832,9 @@ grep '^API_KEY=' .env | awk -F= '{print "API_KEY length:", length($2)}'
 
 - `.env` 已被 `.gitignore` 排除，不要提交或公开。
 - 生产环境务必使用 HTTPS。
+- 账户密码使用 scrypt 加盐哈希，账户 token 只保存 SHA-256；token 等同于密码，不要写入日志。
+- `ADMIN_EMAILS` 只在注册时决定角色，后续修改环境变量不会自动提升已有账户。
+- 注册接口对外开放，如需限制可在 Nginx 侧增加访问控制或自定义注册审核。
 - 定期轮换 API Key。
 - 服务默认只监听 `127.0.0.1`，不要直接暴露 Node 端口，统一走 Nginx。
 - 如需进一步限制来源，可在 Nginx 中配置 `allow` / `deny`。
