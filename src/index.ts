@@ -1,11 +1,15 @@
 import { AccountService } from "./accounts.js";
 import { buildApp } from "./app.js";
 import { loadConfig } from "./config.js";
+import { openDatabase } from "./database.js";
 import { HashCache } from "./hash.js";
+import { MAIL_CLEANUP_INTERVAL_MS, MailService } from "./mails.js";
 import { OpenListClient } from "./openlist.js";
 import { Sha256Service } from "./sha256.js";
 
 const config = loadConfig();
+
+const db = openDatabase(config.accounts.dbPath);
 
 const cache = new HashCache(config.hashCachePath);
 await cache.load();
@@ -27,15 +31,28 @@ const sha256 = new Sha256Service({
 });
 
 const accounts = new AccountService({
-  dbPath: config.accounts.dbPath,
+  db,
   adminEmails: config.accounts.adminEmails,
   tokenTtlDays: config.accounts.tokenTtlDays,
 });
 
-const app = await buildApp({ config, openlist, sha256, accounts });
+const mails = new MailService({ db });
+
+const app = await buildApp({ config, openlist, sha256, accounts, mails });
+
+const mailCleanupTimer = setInterval(() => {
+  try {
+    const removed = mails.purgeExpired();
+    if (removed > 0) app.log.info({ removed }, "purged expired mails");
+  } catch (error) {
+    app.log.error({ err: error }, "failed to purge expired mails");
+  }
+}, MAIL_CLEANUP_INTERVAL_MS);
+mailCleanupTimer.unref();
 
 async function shutdown(signal: string): Promise<void> {
   app.log.info({ signal }, "shutting down");
+  clearInterval(mailCleanupTimer);
   try {
     await app.close();
   } catch (error) {
@@ -47,9 +64,9 @@ async function shutdown(signal: string): Promise<void> {
     app.log.error({ err: error }, "failed to save SHA256 cache");
   }
   try {
-    accounts.close();
+    db.close();
   } catch (error) {
-    app.log.error({ err: error }, "failed to close account database");
+    app.log.error({ err: error }, "failed to close database");
   }
   process.exit(0);
 }

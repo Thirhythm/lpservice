@@ -9,7 +9,9 @@
 - 下载与 SHA256 接口使用单个 API Key，支持 `X-API-Key` 和 `Authorization: Bearer`。
 - 账户接口支持邮箱注册、用户名/邮箱 + 密码登录、JSON 配置同步和权限组。
 - 权限组为 `admin`（管理员）、`reviewer`（审核员）、`user`（普通用户）；管理员由 `ADMIN_EMAILS` 指定。
-- 账户数据使用 Node.js 内置 SQLite 持久化，要求 Node.js >= 22.13。
+- 邮件接口：管理员可发布、修改、删除全员广播或指定用户的邮件；普通账户只能获取自己的邮件列表、标记已读和删除自己的副本。
+- 每封邮件最多在云端保留 30 天，过期后自动从数据库彻底删除。
+- 账户与邮件数据使用 Node.js 内置 SQLite 持久化，要求 Node.js >= 22.13。
 
 ## 目录
 
@@ -97,7 +99,7 @@ curl http://127.0.0.1:3000/healthz
 | `OPENLIST_TIMEOUT_MS` | 否 | `15000` | 单次调用 OpenList 的超时时间 |
 | `HASH_CACHE_PATH` | 否 | `./data/hash-cache.json` | SHA256 缓存文件路径 |
 | `SHA256_CONCURRENCY` | 否 | `2` | 本地计算 SHA256 的并发数 |
-| `ACCOUNT_DB_PATH` | 否 | `./data/accounts.db` | 账户 SQLite 数据库路径 |
+| `ACCOUNT_DB_PATH` | 否 | `./data/accounts.db` | 账户与邮件的 SQLite 数据库路径 |
 | `ADMIN_EMAILS` | 否 | 空 | 逗号分隔的邮箱列表；这些邮箱注册时自动成为 `admin` |
 | `ACCOUNT_TOKEN_TTL_DAYS` | 否 | `30` | 登录 token 有效期（天），每次使用自动顺延 |
 
@@ -162,9 +164,11 @@ OPENLIST_LOCAL_ROOT=/home/user000/openlist
 | --- | --- |
 | `/api/download`、`/api/sha256` | API Key |
 | `/api/account/*` | 登录后获得的账户 token |
+| `/api/mails`、`/api/mails/*` | 登录后获得的账户 token |
+| `/api/admin/mails`、`/api/admin/mails/*` | 登录后获得的账户 token，且角色必须为 `admin` |
 | `/healthz` | 无需鉴权 |
 
-账户 token 不能用于下载接口，API Key 也不能用于账户接口。
+账户 token 不能用于下载接口，API Key 也不能用于账户或邮件接口。非管理员访问管理接口返回 `403 forbidden`。
 
 ### API Key
 
@@ -421,15 +425,183 @@ curl -X PUT \
   http://127.0.0.1:3000/api/account/config
 ```
 
+### 邮件
+
+邮件与账户共用 `ACCOUNT_DB_PATH` 数据库。除特别说明外，邮件接口都使用账户 token：
+
+```http
+Authorization: Bearer <token>
+```
+
+#### 客户端获取邮件列表
+
+```http
+GET /api/mails
+Authorization: Bearer <token>
+```
+
+返回当前账户可见且未过期的邮件，置顶邮件优先，其次按发布时间倒序：
+
+```json
+{
+  "mails": [
+    {
+      "id": "0f4c2f6d-...",
+      "title": "停机维护通知",
+      "content": "今晚 23:00 进行维护。",
+      "sender": "系统",
+      "pinned": true,
+      "createdAt": "2026-11-22T12:00:00.000Z",
+      "updatedAt": "2026-11-22T12:00:00.000Z",
+      "expiresAt": "2026-12-22T12:00:00.000Z",
+      "read": false,
+      "readAt": null
+    }
+  ]
+}
+```
+
+- 全员广播邮件对所有账户可见，包括发布之后新注册的账户。
+- 指定用户邮件只有发布时列出的账户可见。
+- `read` 和 `readAt` 是当前账户自己的状态。
+- 已过期或已被当前账户删除的邮件不会出现在列表中。
+
+#### 标记邮件已读
+
+```http
+POST /api/mails/{id}/read
+Authorization: Bearer <token>
+```
+
+```json
+{"ok": true, "readAt": "2026-11-22T12:05:00.000Z"}
+```
+
+重复调用不会改变首次已读时间。邮件不存在、已过期或已被当前账户删除时返回 `404 mail_not_found`。
+
+#### 删除自己的邮件副本
+
+```http
+DELETE /api/mails/{id}
+Authorization: Bearer <token>
+```
+
+只对当前账户隐藏该邮件，不影响其他账户或管理员的邮件记录。重复删除仍返回 `{"ok":true}`；邮件不存在、已过期或不可见时返回 `404 mail_not_found`。
+
+#### 管理员发布邮件
+
+```http
+POST /api/admin/mails
+Authorization: Bearer <admin token>
+Content-Type: application/json
+
+{
+  "title": "停机维护通知",
+  "sender": "系统",
+  "content": "今晚 23:00 进行维护。",
+  "pinned": true,
+  "ttlDays": 7
+}
+```
+
+字段说明：
+
+| 字段 | 必填 | 说明 |
+| --- | --- | --- |
+| `title` | 是 | 标题，去除首尾空白后 1-120 个字符 |
+| `sender` | 是 | 发送者名称，去除首尾空白后 1-64 个字符 |
+| `content` | 是 | 正文，非空，UTF-8 编码后不超过 64 KiB |
+| `pinned` | 否 | 是否置顶，默认 `false` |
+| `ttlDays` | 否 | 云端保留天数，1-30 的整数，默认 `30`；从发布时间开始计算 |
+| `audience` | 否 | `all`（全员广播，默认）或 `users`（指定用户） |
+| `recipients` | 条件必填 | `audience` 为 `users` 时必填，用户名或邮箱数组，最多 500 项，重复项自动去重 |
+
+指定用户示例：
+
+```json
+{
+  "title": "内测通知",
+  "sender": "运营组",
+  "content": "你已获得内测资格。",
+  "audience": "users",
+  "recipients": ["alice", "bob@example.com"]
+}
+```
+
+- 收件人通过用户名或邮箱匹配，不区分大小写；任意一个标识不存在时返回 `400 unknown_recipient`，并在 `recipient` 字段指出该标识。
+- 发布成功返回 `201`，响应为 `{ "mail": { ... } }`，其中包含 `audience` 和 `recipients`。
+- 投递范围、收件人和有效期只在发布时确定，后续不可修改。
+
+#### 管理员获取全部邮件
+
+```http
+GET /api/admin/mails
+Authorization: Bearer <admin token>
+```
+
+返回所有未过期邮件，非置顶邮件按发布时间倒序，包含 `audience` 和收件人信息：
+
+```json
+{
+  "mails": [
+    {
+      "id": "0f4c2f6d-...",
+      "title": "内测通知",
+      "content": "你已获得内测资格。",
+      "sender": "运营组",
+      "pinned": false,
+      "audience": "users",
+      "recipients": [
+        {"id": "5f0c...", "username": "alice", "email": "alice@example.com"},
+        {"id": "7a1b...", "username": "bob", "email": "bob@example.com"}
+      ],
+      "createdAt": "2026-11-22T12:00:00.000Z",
+      "updatedAt": "2026-11-22T12:00:00.000Z",
+      "expiresAt": "2026-11-29T12:00:00.000Z"
+    }
+  ]
+}
+```
+
+#### 管理员修改邮件
+
+```http
+PATCH /api/admin/mails/{id}
+Authorization: Bearer <admin token>
+Content-Type: application/json
+
+{
+  "title": "停机维护通知（更新）",
+  "pinned": false
+}
+```
+
+- 只允许修改 `title`、`content`、`sender`、`pinned`，至少提供一个字段。
+- 不能修改投递范围、收件人和有效期；需要调整时请删除后重新发布。
+- 邮件不存在或已过期时返回 `404 mail_not_found`。
+
+#### 管理员删除邮件
+
+```http
+DELETE /api/admin/mails/{id}
+Authorization: Bearer <admin token>
+```
+
+彻底删除邮件，所有账户的列表立即不再返回该邮件；邮件不存在或已过期时返回 `404 mail_not_found`。
+
+#### 过期与清理
+
+- 每封邮件从发布时起最多保留 30 天；`ttlDays` 只能设置更短的有效期。
+- 过期邮件会被彻底删除，关联的已读/客户端删除状态一并级联删除，无法恢复。
+- 每次调用邮件接口前都会先清理过期数据；服务运行时还会每小时后台清理一次。
+
 ### 权限组
 
 | 角色 | 说明 |
 | --- | --- |
-| `admin` | 管理员，注册邮箱在 `ADMIN_EMAILS` 中时自动获得 |
+| `admin` | 管理员，注册邮箱在 `ADMIN_EMAILS` 中时自动获得；可管理邮件 |
 | `reviewer` | 审核员，为后续后台面板预留 |
-| `user` | 普通用户，默认角色 |
-
-当前版本只存储角色，尚未开放管理接口；后续后台面板可基于该字段做权限控制。
+| `user` | 普通用户，默认角色；可使用账户与客户端邮件接口 |
 
 ### 健康检查
 
@@ -457,16 +629,19 @@ GET /healthz
 | HTTP 状态 | `error` | 说明 |
 | --- | --- | --- |
 | 400 | `invalid_module` | `module` 缺失或不在白名单 |
-| 400 | `invalid_input` / `invalid_username` / `invalid_email` / `invalid_password` | 注册或登录参数不合法 |
+| 400 | `invalid_input` / `invalid_username` / `invalid_email` / `invalid_password` | 注册、登录或邮件参数不合法 |
 | 400 | `invalid_version` / `invalid_config` | 配置版本缺失或 `config` 缺失 |
+| 400 | `unknown_recipient` | 邮件收件人用户名或邮箱不存在，响应包含 `recipient` |
 | 400 | `invalid_json` | 请求体不是合法 JSON |
 | 401 | `unauthorized` | API Key 或账户 token 缺失、错误或已过期 |
 | 401 | `invalid_credentials` | 用户名/邮箱或密码错误 |
 | 403 | `account_disabled` | 账户已被禁用 |
+| 403 | `forbidden` | 当前账户角色不是 `admin`，无法访问邮件管理接口 |
 | 404 | `not_found` | 模块目录在 OpenList 中不存在 |
+| 404 | `mail_not_found` | 邮件不存在、已过期或当前账户不可见 |
 | 409 | `account_exists` | 用户名或邮箱已被注册 |
 | 409 | `version_conflict` | 配置版本不匹配，响应包含当前 `version` |
-| 413 | `config_too_large` / `body_too_large` | 配置超过 1 MiB 或请求体过大 |
+| 413 | `config_too_large` / `body_too_large` | 配置超过 1 MiB 或请求体过大（邮件请求体上限 256 KiB） |
 | 502 | `openlist_error` | OpenList 不可达、登录失败或接口返回错误 |
 | 502 | `hash_failed` | `hash_info` 缺失且本地文件无法读取或大小发生变化 |
 | 500 | `internal_error` | 服务内部错误 |

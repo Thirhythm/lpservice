@@ -1,7 +1,5 @@
 import { createHash, randomBytes, randomUUID } from "node:crypto";
-import { mkdirSync } from "node:fs";
-import path from "node:path";
-import { DatabaseSync } from "node:sqlite";
+import type { DatabaseSync } from "node:sqlite";
 import { hashPassword, verifyPassword } from "./password.js";
 import {
   isValidEmail,
@@ -13,7 +11,6 @@ import {
 
 export const CONFIG_MAX_BYTES = 1024 * 1024;
 
-const SCHEMA_VERSION = 1;
 const TOKEN_BYTES = 32;
 
 export type AccountRole = "admin" | "reviewer" | "user";
@@ -42,7 +39,7 @@ export interface ConfigDocument {
 }
 
 export interface AccountServiceOptions {
-  dbPath: string;
+  db: DatabaseSync;
   adminEmails: ReadonlySet<string>;
   tokenTtlDays: number;
   now?: () => Date;
@@ -84,39 +81,6 @@ interface ConfigRow {
   updated_at: string;
 }
 
-const SCHEMA = `
-CREATE TABLE IF NOT EXISTS users (
-  id TEXT PRIMARY KEY,
-  username TEXT NOT NULL,
-  username_lower TEXT NOT NULL UNIQUE,
-  email TEXT NOT NULL,
-  email_lower TEXT NOT NULL UNIQUE,
-  password_hash TEXT NOT NULL,
-  role TEXT NOT NULL CHECK (role IN ('admin', 'reviewer', 'user')),
-  status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'disabled')),
-  created_at TEXT NOT NULL,
-  updated_at TEXT NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS sessions (
-  token_hash TEXT PRIMARY KEY,
-  user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-  created_at TEXT NOT NULL,
-  expires_at TEXT NOT NULL,
-  last_used_at TEXT NOT NULL
-);
-
-CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id);
-CREATE INDEX IF NOT EXISTS idx_sessions_expires ON sessions(expires_at);
-
-CREATE TABLE IF NOT EXISTS configs (
-  user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
-  version INTEGER NOT NULL,
-  data TEXT NOT NULL,
-  updated_at TEXT NOT NULL
-);
-`;
-
 export class AccountService {
   private readonly db: DatabaseSync;
   private readonly adminEmails: ReadonlySet<string>;
@@ -124,18 +88,10 @@ export class AccountService {
   private readonly now: () => Date;
 
   constructor(options: AccountServiceOptions) {
+    this.db = options.db;
     this.adminEmails = options.adminEmails;
     this.tokenTtlMs = options.tokenTtlDays * 86_400_000;
     this.now = options.now ?? (() => new Date());
-
-    if (options.dbPath !== ":memory:") {
-      mkdirSync(path.dirname(options.dbPath), { recursive: true });
-    }
-    this.db = new DatabaseSync(options.dbPath);
-    this.db.exec("PRAGMA journal_mode = WAL");
-    this.db.exec("PRAGMA foreign_keys = ON");
-    this.db.exec("PRAGMA busy_timeout = 5000");
-    this.migrate();
   }
 
   async register(body: unknown): Promise<SessionResult> {
@@ -317,26 +273,6 @@ export class AccountService {
     }
 
     return { version: nextVersion, config: input.config, updatedAt: timestamp };
-  }
-
-  close(): void {
-    this.db.close();
-  }
-
-  private migrate(): void {
-    const row = this.db.prepare("PRAGMA user_version").get() as unknown as
-      | { user_version: number }
-      | undefined;
-    const current = row?.user_version ?? 0;
-    if (current > SCHEMA_VERSION) {
-      throw new Error(
-        `account database schema version ${current} is newer than supported version ${SCHEMA_VERSION}`,
-      );
-    }
-    this.db.exec(SCHEMA);
-    if (current < SCHEMA_VERSION) {
-      this.db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
-    }
   }
 
   private findUserId(column: "username_lower" | "email_lower", value: string): string | undefined {

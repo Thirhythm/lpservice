@@ -8,7 +8,9 @@ import test from "node:test";
 import { AccountService } from "../src/accounts.js";
 import { buildApp } from "../src/app.js";
 import type { Config } from "../src/config.js";
+import { openDatabase } from "../src/database.js";
 import { HashCache } from "../src/hash.js";
+import { MailService } from "../src/mails.js";
 import type { OpenListApi, OpenListFileObject } from "../src/openlist.js";
 import { Sha256Service } from "../src/sha256.js";
 
@@ -59,19 +61,27 @@ async function createHarness(options: HarnessOptions = {}) {
   const cache = new HashCache(cachePath);
   await cache.load();
   const sha256 = new Sha256Service({ cache, localRoot, basePath: "/", concurrency: 2 });
+  const db = openDatabase(config.accounts.dbPath);
   const accounts = new AccountService({
-    dbPath: config.accounts.dbPath,
+    db,
     adminEmails,
     tokenTtlDays: config.accounts.tokenTtlDays,
     now: options.now,
   });
-  const app = await buildApp({ config, openlist: new FakeOpenList(), sha256, accounts });
+  const mails = new MailService({ db, now: options.now });
+  const app = await buildApp({
+    config,
+    openlist: new FakeOpenList(),
+    sha256,
+    accounts,
+    mails,
+  });
 
   return {
     app,
     async close() {
       await app.close();
-      accounts.close();
+      db.close();
       await rm(directory, { recursive: true, force: true });
     },
   };
@@ -310,13 +320,14 @@ test("account tokens do not replace the API key on download endpoints", async (t
 
 test("session tokens expire and slide with use", async (t) => {
   let current = new Date("2026-01-01T00:00:00.000Z");
+  const db = openDatabase(":memory:");
   const service = new AccountService({
-    dbPath: ":memory:",
+    db,
     adminEmails: new Set<string>(),
     tokenTtlDays: 1,
     now: () => current,
   });
-  t.after(() => service.close());
+  t.after(() => db.close());
 
   const { token } = await service.register({
     username: "timeuser",

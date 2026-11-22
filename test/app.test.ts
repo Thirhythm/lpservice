@@ -8,7 +8,9 @@ import test from "node:test";
 import { buildApp } from "../src/app.js";
 import { AccountService } from "../src/accounts.js";
 import type { Config } from "../src/config.js";
+import { openDatabase } from "../src/database.js";
 import { HashCache } from "../src/hash.js";
+import { MailService } from "../src/mails.js";
 import type { OpenListApi, OpenListFileObject } from "../src/openlist.js";
 import { Sha256Service } from "../src/sha256.js";
 
@@ -72,12 +74,14 @@ async function createHarness(options: HarnessOptions = {}) {
     basePath: "/",
     concurrency: 2,
   });
+  const db = openDatabase(config.accounts.dbPath);
   const accounts = new AccountService({
-    dbPath: config.accounts.dbPath,
+    db,
     adminEmails: config.accounts.adminEmails,
     tokenTtlDays: config.accounts.tokenTtlDays,
   });
-  const app = await buildApp({ config, openlist, sha256, accounts });
+  const mails = new MailService({ db });
+  const app = await buildApp({ config, openlist, sha256, accounts, mails });
 
   return {
     app,
@@ -87,7 +91,7 @@ async function createHarness(options: HarnessOptions = {}) {
     cachePath,
     async close() {
       await app.close();
-      accounts.close();
+      db.close();
       await rm(directory, { recursive: true, force: true });
     },
   };

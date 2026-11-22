@@ -3,6 +3,8 @@ import { AccountError, type AccountService } from "./accounts.js";
 import { registerAccountRoutes } from "./account-routes.js";
 import { createApiKeyGuard } from "./auth.js";
 import type { Config } from "./config.js";
+import { registerMailRoutes } from "./mail-routes.js";
+import { MailError, type MailService } from "./mails.js";
 import { ModuleError, resolveModule } from "./modules.js";
 import { OpenListError, type OpenListApi } from "./openlist.js";
 import { buildDownloadUrl, displayOpenlistPath, joinOpenlistPath } from "./paths.js";
@@ -13,6 +15,7 @@ export interface AppDependencies {
   openlist: OpenListApi;
   sha256: Sha256Service;
   accounts: AccountService;
+  mails: MailService;
 }
 
 interface ModuleQuery {
@@ -20,7 +23,7 @@ interface ModuleQuery {
 }
 
 export async function buildApp(dependencies: AppDependencies): Promise<FastifyInstance> {
-  const { config, openlist, sha256, accounts } = dependencies;
+  const { config, openlist, sha256, accounts, mails } = dependencies;
   const app = Fastify({
     logger: {
       level: process.env.LOG_LEVEL ?? "info",
@@ -38,6 +41,7 @@ export async function buildApp(dependencies: AppDependencies): Promise<FastifyIn
   app.get("/healthz", async () => ({ status: "ok" }));
 
   registerAccountRoutes(app, accounts);
+  registerMailRoutes(app, accounts, mails);
 
   app.get("/api/download", { preHandler: guard }, async (request, reply) => {
     reply.header("Cache-Control", "no-store");
@@ -122,6 +126,11 @@ export async function buildApp(dependencies: AppDependencies): Promise<FastifyIn
       return reply.code(502).send({ error: "hash_failed", message: error.message });
     }
     if (error instanceof AccountError) {
+      return reply
+        .code(error.statusCode)
+        .send({ error: error.code, message: error.message, ...error.details });
+    }
+    if (error instanceof MailError) {
       return reply
         .code(error.statusCode)
         .send({ error: error.code, message: error.message, ...error.details });

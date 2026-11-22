@@ -50,7 +50,7 @@ export function registerAccountRoutes(app: FastifyInstance, accounts: AccountSer
   );
 }
 
-function createAccountGuard(accounts: AccountService) {
+export function createAccountGuard(accounts: AccountService) {
   return async function accountGuard(
     request: FastifyRequest,
     reply: FastifyReply,
