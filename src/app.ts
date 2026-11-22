@@ -1,10 +1,12 @@
 import Fastify, { type FastifyInstance } from "fastify";
 import { AccountError, type AccountService } from "./accounts.js";
 import { registerAccountRoutes } from "./account-routes.js";
+import { registerAdminUserRoutes } from "./admin-user-routes.js";
 import { createApiKeyGuard } from "./auth.js";
 import { CloudError, type CloudService } from "./cloud.js";
 import { registerCloudRoutes } from "./cloud-routes.js";
 import type { Config } from "./config.js";
+import { registerDashboardRoutes } from "./dashboard-routes.js";
 import { registerMailRoutes } from "./mail-routes.js";
 import { MailError, type MailService } from "./mails.js";
 import { ModuleError, resolveModule } from "./modules.js";
@@ -13,6 +15,7 @@ import { buildDownloadUrl, displayOpenlistPath, joinOpenlistPath } from "./paths
 import type { ServiceStateStore } from "./service-state.js";
 import { HashComputationError, type Sha256Service } from "./sha256.js";
 import { registerSuperAdminRoutes } from "./superadmin-routes.js";
+import { SystemMetricsService } from "./system-metrics.js";
 
 export interface AppDependencies {
   config: Config;
@@ -22,6 +25,7 @@ export interface AppDependencies {
   mails: MailService;
   cloud: CloudService;
   serviceState: ServiceStateStore;
+  systemMetrics?: SystemMetricsService;
 }
 
 interface ModuleQuery {
@@ -31,6 +35,9 @@ interface ModuleQuery {
 export async function buildApp(dependencies: AppDependencies): Promise<FastifyInstance> {
   const { config, openlist, sha256, accounts, mails, cloud, serviceState } =
     dependencies;
+  const systemMetrics =
+    dependencies.systemMetrics ??
+    new SystemMetricsService({ diskRoot: config.openlist.localRoot });
   const app = Fastify({
     logger: {
       level: process.env.LOG_LEVEL ?? "info",
@@ -56,7 +63,9 @@ export async function buildApp(dependencies: AppDependencies): Promise<FastifyIn
   registerAccountRoutes(app, accounts, serviceState);
   registerMailRoutes(app, accounts, mails, serviceState);
   registerCloudRoutes(app, accounts, cloud, serviceState, config.cloud.uploadMaxBytes);
+  registerAdminUserRoutes(app, accounts, serviceState);
   registerSuperAdminRoutes(app, accounts, serviceState);
+  registerDashboardRoutes(app, accounts, serviceState, systemMetrics);
 
   app.get("/api/download", { preHandler: guard }, async (request, reply) => {
     reply.header("Cache-Control", "no-store");

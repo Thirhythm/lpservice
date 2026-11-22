@@ -12,6 +12,7 @@
 - 邮件接口：管理员只能发布、修改、删除自己发布的邮件；超级管理员可管理全部邮件；普通账户只能获取自己的邮件列表、标记已读和删除自己的副本。
 - 云资源管理接口：管理员可浏览、搜索、新建、重命名、移动、复制、删除和上传 OpenList 中的文件，操作范围限制在 `OPENLIST_BASE_PATH` 内；审核员只能浏览和操作 `/SongPackages` 下的文件。
 - 超级管理员可通过 `/api/superadmin/*` 任免管理员/审核员，并切换服务“正常运行 / 停服维护”状态。
+- 内置 `/dashboard` 管理后台（LuoPulse Adornment Console），使用自包含的 Material Design 3 风格前端，按角色提供仪表板、用户管理、云资源、邮件和维护模式。
 - 每封邮件最多在云端保留 30 天，过期后自动从数据库彻底删除。
 - 账户与邮件数据使用 Node.js 内置 SQLite 持久化，要求 Node.js >= 22.13。
 
@@ -20,6 +21,7 @@
 - [快速开始](#快速开始)
 - [配置说明](#配置说明)
 - [鉴权](#鉴权)
+- [管理后台](#管理后台)
 - [API 说明](#api-说明)
 - [SHA256 计算与缓存](#sha256-计算与缓存)
 - [下载链接说明](#下载链接说明)
@@ -172,12 +174,16 @@ OPENLIST_LOCAL_ROOT=/home/user000/openlist
 | `/api/mails`、`/api/mails/*` | 登录后获得的账户 token |
 | `/api/admin/mails`、`/api/admin/mails/*` | 登录后获得的账户 token，且角色为 `admin` 或 `superadmin` |
 | `/api/admin/cloud/*` | 浏览、搜索、重命名、移动、删除：`reviewer` 及以上；新建目录、复制、上传：`admin` 及以上 |
+| `/api/admin/users` | 登录后获得的账户 token，且角色为 `admin` 或 `superadmin` |
+| `/api/admin/users/{id}/status`、`DELETE /api/admin/users/{id}` | 登录后获得的账户 token，`admin` 只能操作 `user` 账户，`superadmin` 可操作所有非超级管理员账户 |
+| `/api/dashboard/overview` | 登录后获得的账户 token，且角色为 `reviewer` 及以上 |
 | `/api/superadmin/*` | 登录后获得的账户 token，且角色必须为 `superadmin` |
+| `/dashboard`、`/dashboard/*` | 无需鉴权，返回静态管理后台页面；页面内通过账户 token 调用受保护接口 |
 | `/healthz` | 无需鉴权 |
 
 账户 token 不能用于下载接口，API Key 也不能用于账户、邮件或云资源接口。角色不足时返回 `403 forbidden`。
 
-停服维护开启后，`/api/download`、`/api/sha256` 返回 `503 service_maintenance`；已登录的 `user` 访问账户和邮件接口也会返回 503，`admin` 及以上不受影响。登录、注册接口仍然可用。
+停服维护开启后，`/api/download`、`/api/sha256` 返回 `503 service_maintenance`；已登录的 `user` 访问账户和邮件接口也会返回 503，`reviewer`、`admin`、`superadmin` 不受影响。登录、注册接口仍然可用。
 
 ### API Key
 
@@ -217,6 +223,41 @@ Authorization: Bearer <token>
 - token 缺失、错误或过期时返回 `401 unauthorized`。
 
 服务日志默认会对 `authorization` 和 `x-api-key` 请求头做脱敏。
+
+## 管理后台
+
+LuoPulse Adornment Console 地址：`https://<你的域名>/dashboard`
+
+- 使用已有账户的用户名或邮箱 + 密码登录，仅 `superadmin`、`admin`、`reviewer` 可进入；`user` 账户会被拒绝并提示无权限。
+- 登录 token 保存在当前浏览器的 `localStorage` 中，退出登录后立即从浏览器和服务端撤销。
+- 页面使用自包含的 Material Design 3 风格实现，位于 `public/dashboard/`，由 Fastify 直接提供静态文件，无需前端构建步骤或外部 CDN。
+- 静态页面本身无需鉴权，但所有数据接口仍然校验账户 token 和角色；页面响应带有 CSP、`X-Frame-Options`、`X-Content-Type-Options` 等安全头。
+- 路由使用 hash：`#/overview`、`#/users`、`#/cloud`、`#/mails`、`#/maintenance`，默认进入仪表板。
+
+### 功能与角色
+
+| 功能 | `superadmin` | `admin` | `reviewer` |
+| --- | --- | --- | --- |
+| 仪表板（总用户数、服务状态） | 可查看 | 可查看 | 可查看 |
+| 服务器资源占用（CPU/内存/磁盘/负载/运行时长） | 可查看 | 不可查看 | 不可查看 |
+| 用户管理 | 查看全部账户，任免角色，启用/禁用/删除非超级管理员账户 | 查看全部账户，启用/禁用/删除 `user` 账户 | 无入口 |
+| 云资源管理 | 全部目录与操作 | 全部目录与操作 | 仅 `/SongPackages`，仅文件重命名/移动/删除 |
+| 邮件管理 | 管理全部邮件 | 管理自己发布的邮件 | 无入口 |
+| 维护模式 | 可切换 | 无入口 | 无入口 |
+
+仪表板中的服务器指标由后端采样：
+
+- CPU：短间隔采样的宿主机总体使用率与逻辑核心数。
+- 内存：宿主机总内存、已用/空闲内存与使用率。
+- 磁盘：`OPENLIST_LOCAL_ROOT` 所在文件系统的总量、已用、可用与使用率；路径不可读时显示为不可用。
+- 负载与运行时长：`os.loadavg()` 与 `os.uptime()`。
+
+用户管理的限制：
+
+- 任何人都不能修改自己的账户状态，也不能禁用或删除 `superadmin` 账户。
+- `admin` 只能对 `user` 账户执行启用、禁用、删除；不能变更任何角色。
+- 禁用账户会立即删除该账户的全部会话，使其退出登录并无法再次登录，直到重新启用。
+- 删除账户会级联删除会话、配置、邮件收件关系与邮件已读状态；该账户发布过的邮件会保留，但发布者字段置空。
 
 ## API 说明
 
@@ -843,17 +884,90 @@ Content-Type: application/json
 
 - `/api/download`、`/api/sha256` 返回 `503 service_maintenance`。
 - `user` 角色访问 `/api/account/*`、`/api/mails*` 返回 503。
-- `admin`、`superadmin` 和后台管理接口不受影响。
+- `reviewer`、`admin`、`superadmin` 和后台管理接口不受影响。
 - 登录、注册接口保持可用，便于管理员在维护期间处理事务。
+
+### 管理后台数据接口
+
+#### 仪表板概览
+
+```http
+GET /api/dashboard/overview
+Authorization: Bearer <reviewer/admin/superadmin token>
+```
+
+```json
+{
+  "totalUsers": 12,
+  "service": {"mode": "running", "updatedAt": null},
+  "generatedAt": "2026-11-22T13:00:00.000Z"
+}
+```
+
+`superadmin` 调用时额外返回 `system` 字段：
+
+```json
+{
+  "system": {
+    "sampledAt": "2026-11-22T13:00:00.100Z",
+    "hostname": "lpserver",
+    "platform": "linux",
+    "arch": "x64",
+    "uptimeSeconds": 86400,
+    "cpu": {"usagePercent": 12.5, "cores": 4},
+    "memory": {"totalBytes": 8589934592, "usedBytes": 4294967296, "freeBytes": 4294967296, "usagePercent": 50},
+    "disk": {"path": "/home/user000/openlist", "totalBytes": 107374182400, "usedBytes": 53687091200, "availableBytes": 53687091200, "usagePercent": 50},
+    "load": {"one": 0.42, "five": 0.5, "fifteen": 0.6}
+  }
+}
+```
+
+- `reviewer`、`admin`、`superadmin` 均可访问总用户数与服务状态。
+- 服务器指标只对 `superadmin` 返回；磁盘路径不可读时 `disk` 为 `null`。
+
+#### 管理员用户列表
+
+```http
+GET /api/admin/users?q=ali&role=user&page=1&perPage=50
+Authorization: Bearer <admin or superadmin token>
+```
+
+- 参数和返回结构与 `GET /api/superadmin/users` 一致。
+- `admin` 可以查看全部账户，但只能修改 `user` 账户的状态或删除它们；角色变更仍使用 `/api/superadmin/users/{id}/role`，仅超级管理员可调用。
+
+#### 启用或禁用账户
+
+```http
+PATCH /api/admin/users/{id}/status
+Authorization: Bearer <admin or superadmin token>
+Content-Type: application/json
+
+{"status": "disabled"}
+```
+
+- `status` 只能是 `active` 或 `disabled`。
+- `admin` 只能操作 `user` 账户；`superadmin` 可操作所有非 `superadmin` 账户。
+- 不能修改自己的账户状态，也不能禁用任何 `superadmin` 账户，否则返回 `403 forbidden`。
+- 禁用会立即删除目标账户的全部会话。
+
+#### 删除账户
+
+```http
+DELETE /api/admin/users/{id}
+Authorization: Bearer <admin or superadmin token>
+```
+
+- 权限规则与启用/禁用一致：`admin` 只能删除 `user` 账户；不能删除自己或 `superadmin`。
+- 删除会级联移除该账户的会话、配置、邮件收件关系和已读状态；其发布的邮件保留，`created_by` 置空。
 
 ### 权限组
 
 | 角色 | 说明 |
 | --- | --- |
-| `superadmin` | 超级管理员，注册邮箱在 `SUPER_ADMIN_EMAILS` 中时自动获得；拥有管理员全部权限，可任免管理员/审核员、切换服务运行状态 |
-| `admin` | 管理员，注册邮箱在 `ADMIN_EMAILS` 中时自动获得；可管理自己发布的邮件和全部云资源 |
-| `reviewer` | 审核员，由超级管理员任命；可浏览 `/SongPackages`，并对其中文件执行重命名、移动、删除 |
-| `user` | 普通用户，默认角色；可使用账户与客户端邮件接口 |
+| `superadmin` | 超级管理员，注册邮箱在 `SUPER_ADMIN_EMAILS` 中时自动获得；拥有管理员全部权限，可任免管理员/审核员、管理所有非超级管理员账户、切换服务运行状态，并在仪表板查看服务器资源指标 |
+| `admin` | 管理员，注册邮箱在 `ADMIN_EMAILS` 中时自动获得；可管理自己发布的邮件、全部云资源，并可查看全部用户、启用/禁用/删除 `user` 账户 |
+| `reviewer` | 审核员，由超级管理员任命；可登录管理后台，浏览 `/SongPackages`，并对其中文件执行重命名、移动、删除 |
+| `user` | 普通用户，默认角色；可使用账户与客户端邮件接口，不能登录管理后台 |
 
 角色等级为 `user` < `reviewer` < `admin` < `superadmin`，管理接口按等级校验。
 
@@ -887,6 +1001,7 @@ GET /healthz
 | 400 | `invalid_version` / `invalid_config` | 配置版本缺失或 `config` 缺失 |
 | 400 | `invalid_current_password` | 修改密码时当前密码错误 |
 | 400 | `invalid_role` | 角色不是 `user` / `reviewer` / `admin`（或查询参数中的角色非法） |
+| 400 | `invalid_status` | 账户状态不是 `active` 或 `disabled` |
 | 400 | `invalid_service_mode` | 服务状态不是 `running` 或 `maintenance` |
 | 400 | `unknown_recipient` | 邮件收件人用户名或邮箱不存在，响应包含 `recipient` |
 | 400 | `invalid_json` | 请求体不是合法 JSON |
@@ -894,11 +1009,11 @@ GET /healthz
 | 401 | `unauthorized` | API Key 或账户 token 缺失、错误或已过期 |
 | 401 | `invalid_credentials` | 用户名/邮箱或密码错误 |
 | 403 | `account_disabled` | 账户已被禁用 |
-| 403 | `forbidden` | 角色不足、修改超级管理员角色、管理他人邮件，或审核员访问 `/SongPackages` 外的路径/目录 |
+| 403 | `forbidden` | 角色不足、修改超级管理员/自己的账户、管理员操作非 `user` 账户、管理他人邮件，或审核员访问 `/SongPackages` 外的路径/目录 |
 | 403 | `openlist_error` | OpenList 拒绝操作，例如配置账号没有该路径的写权限 |
 | 404 | `not_found` | 模块目录、云资源文件或目录在 OpenList 中不存在 |
 | 404 | `mail_not_found` | 邮件不存在、已过期或当前账户不可见 |
-| 404 | `user_not_found` | 超级管理员接口指定的用户不存在 |
+| 404 | `user_not_found` | 用户管理接口指定的用户不存在 |
 | 409 | `account_exists` | 用户名或邮箱已被注册 |
 | 409 | `version_conflict` | 配置版本不匹配，响应包含当前 `version` |
 | 503 | `service_maintenance` | 服务处于停服维护状态 |
@@ -963,6 +1078,8 @@ mkdir -p data
 chown -R user000:user000 /opt/lpserver
 ```
 
+管理后台静态文件位于 `public/dashboard/`，服务按 `dist/index.js` 的同级目录 `../public/dashboard` 查找资源。部署时请保留整个项目目录（至少同时保留 `dist/` 和 `public/`），不要只复制 `dist/`。
+
 确认 `user000` 能读取 OpenList 文件：
 
 ```bash
@@ -1009,7 +1126,7 @@ systemctl reload nginx
 - 如果使用非默认端口或地址，调整 `proxy_pass`
 - 云资源上传的 `client_max_body_size`（示例为 `2048m`），需要与 `.env` 中的 `CLOUD_UPLOAD_MAX_BYTES` 保持一致；该 location 已关闭 `proxy_request_buffering`，上传会直接流式转发到服务端
 
-Nginx 示例只允许 `GET`、`POST`、`PUT`、`PATCH`、`DELETE` 访问 `/api/`，并为 SHA256 首次计算保留了较长的超时时间。
+Nginx 示例只允许 `GET`、`POST`、`PUT`、`PATCH`、`DELETE` 访问 `/api/`，并为 SHA256 首次计算保留了较长的超时时间。`/dashboard` 只允许 `GET`，用于访问管理后台静态页面和资源。
 
 ### 5. 验证
 
@@ -1020,6 +1137,8 @@ curl -H "X-API-Key: <API_KEY>" \
 curl -H "X-API-Key: <API_KEY>" \
   "https://api.example.com/api/sha256?module=sympathy"
 ```
+
+然后在浏览器中打开 `https://api.example.com/dashboard`，使用管理员账户登录并确认对应角色的导航与功能可见。
 
 ### 在 1Panel 面板上安装 Node.js
 

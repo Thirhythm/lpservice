@@ -1,23 +1,11 @@
 import type { FastifyInstance } from "fastify";
 import { createAccountGuard, requireRole } from "./account-routes.js";
-import {
-  AccountError,
-  type AccountRole,
-  type AccountService,
-} from "./accounts.js";
-import { isAccountRole } from "./roles.js";
+import { AccountError, type AccountService } from "./accounts.js";
 import {
   isServiceMode,
   type ServiceStateStore,
 } from "./service-state.js";
-
-interface UsersQuery {
-  q?: unknown;
-  search?: unknown;
-  role?: unknown;
-  page?: unknown;
-  perPage?: unknown;
-}
+import { parseListUsersQuery } from "./user-query.js";
 
 export function registerSuperAdminRoutes(
   app: FastifyInstance,
@@ -29,13 +17,7 @@ export function registerSuperAdminRoutes(
 
   app.get("/api/superadmin/users", { preHandler: superAdminGuard }, async (request, reply) => {
     reply.header("Cache-Control", "no-store");
-    const query = request.query as UsersQuery;
-    return accounts.listUsers({
-      search: queryString(query.search) ?? queryString(query.q),
-      role: optionalRole(query.role),
-      page: queryInteger(query.page, 1, "page"),
-      perPage: queryInteger(query.perPage, 50, "perPage"),
-    });
+    return accounts.listUsers(parseListUsersQuery(request.query));
   });
 
   app.patch(
@@ -81,33 +63,4 @@ export function registerSuperAdminRoutes(
       return serviceState.setMode(mode);
     },
   );
-}
-
-function queryString(value: unknown): string | undefined {
-  if (typeof value === "string") return value;
-  if (Array.isArray(value) && typeof value[0] === "string") return value[0];
-  return undefined;
-}
-
-function queryInteger(value: unknown, fallback: number, field: string): number {
-  const raw = queryString(value);
-  if (raw === undefined || raw === "") return fallback;
-  const parsed = Number(raw);
-  if (!Number.isSafeInteger(parsed) || parsed < 1) {
-    throw new AccountError(400, "invalid_input", `${field} must be a positive integer`);
-  }
-  return parsed;
-}
-
-function optionalRole(value: unknown): AccountRole | undefined {
-  const raw = queryString(value);
-  if (raw === undefined || raw === "") return undefined;
-  if (!isAccountRole(raw)) {
-    throw new AccountError(
-      400,
-      "invalid_role",
-      "role must be superadmin, admin, reviewer or user",
-    );
-  }
-  return raw;
 }

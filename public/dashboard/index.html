@@ -1,0 +1,112 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="theme-color" content="#0061A4" />
+    <title>LuoPulse Adornment Console</title>
+    <link rel="icon" type="image/png" sizes="32x32" href="/dashboard/favicon-32.png" />
+    <link rel="icon" type="image/png" sizes="192x192" href="/dashboard/favicon-192.png" />
+    <link rel="stylesheet" href="/dashboard/styles.css" />
+  </head>
+  <body>
+    <div class="app-root">
+      <section id="login-view" class="login-view" hidden>
+        <div class="login-hero" aria-hidden="true">
+          <div class="hero-shape hero-shape-a"></div>
+          <div class="hero-shape hero-shape-b"></div>
+          <div class="hero-shape hero-shape-c"></div>
+          <div class="hero-copy">
+            <div class="hero-logo">
+              <img src="/dashboard/favicon-192.png" alt="" />
+            </div>
+            <h1>LuoPulse Adornment<br /><span>Console</span></h1>
+          </div>
+        </div>
+        <div class="login-panel">
+          <div class="login-card">
+            <div class="login-card-head">
+              <h2>登录</h2>
+            </div>
+            <form id="login-form" novalidate>
+              <label class="text-field" for="login-identifier">
+                <span class="text-field-label">用户名或邮箱</span>
+                <input
+                  id="login-identifier"
+                  name="identifier"
+                  autocomplete="username"
+                  spellcheck="false"
+                  required
+                />
+              </label>
+              <label class="text-field" for="login-password">
+                <span class="text-field-label">密码</span>
+                <input
+                  id="login-password"
+                  name="password"
+                  type="password"
+                  autocomplete="current-password"
+                  required
+                />
+              </label>
+              <p id="login-error" class="form-error" role="alert" hidden></p>
+              <button id="login-submit" class="md-button filled login-submit" type="submit">
+                <span class="button-label">登录</span>
+                <span class="button-spinner" hidden></span>
+              </button>
+            </form>
+          </div>
+        </div>
+      </section>
+
+      <div id="app-shell" class="app-shell" hidden>
+        <div id="drawer-scrim" class="drawer-scrim"></div>
+        <aside id="nav-drawer" class="nav-drawer" aria-label="主导航">
+          <div class="drawer-head">
+            <div class="brand-mark">
+              <img src="/dashboard/favicon-192.png" alt="" />
+            </div>
+            <div class="drawer-brand">
+              <strong>LuoPulse Adornment</strong>
+              <span>Console</span>
+            </div>
+          </div>
+          <nav id="nav-list" class="nav-list"></nav>
+          <div class="drawer-footer">
+            <div class="account-block">
+              <div class="avatar" id="drawer-avatar">?</div>
+              <div class="account-copy">
+                <strong id="drawer-username"></strong>
+                <span id="drawer-email"></span>
+              </div>
+            </div>
+            <button id="logout-button" class="md-button text full-width" type="button">
+              <span class="button-icon" data-icon="logout"></span>
+              <span class="button-label">退出登录</span>
+            </button>
+          </div>
+        </aside>
+        <div class="main-column">
+          <header class="top-app-bar">
+            <button id="menu-button" class="icon-button" type="button" aria-label="打开导航">
+              <span data-icon="menu"></span>
+            </button>
+            <div class="top-title">
+              <span id="page-title">仪表板</span>
+            </div>
+            <div class="top-actions">
+              <span id="top-role-chip" class="chip role-chip"></span>
+            </div>
+          </header>
+          <main id="page-root" class="page-root"></main>
+        </div>
+      </div>
+    </div>
+
+    <div id="snackbar-host" class="snackbar-host" aria-live="polite"></div>
+    <div id="dialog-host"></div>
+    <div id="menu-layer" class="menu-layer"></div>
+
+    <script type="module" src="/dashboard/app.js"></script>
+  </body>
+</html>

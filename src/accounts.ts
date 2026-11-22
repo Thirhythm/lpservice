@@ -2,6 +2,7 @@ import { createHash, randomBytes, randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import { hashPassword, verifyPassword } from "./password.js";
 import {
+  hasRoleAtLeast,
   isAccountRole,
   isAssignableRole,
   type AccountRole,
@@ -21,6 +22,10 @@ export const CONFIG_MAX_BYTES = 1024 * 1024;
 const TOKEN_BYTES = 32;
 
 export type AccountStatus = "active" | "disabled";
+
+export function isAccountStatus(value: unknown): value is AccountStatus {
+  return value === "active" || value === "disabled";
+}
 
 export interface AccountUser {
   id: string;
@@ -451,6 +456,43 @@ export class AccountService {
     };
   }
 
+  countUsers(): number {
+    const row = this.db
+      .prepare("SELECT COUNT(*) AS count FROM users")
+      .get() as unknown as { count: number };
+    return row.count;
+  }
+
+  setStatus(actor: AccountUser, targetId: string, body: unknown): AccountUser {
+    const input = requireObject(body);
+    if (!isAccountStatus(input.status)) {
+      throw new AccountError(400, "invalid_status", 'status must be "active" or "disabled"');
+    }
+
+    const target = this.db
+      .prepare("SELECT id, role FROM users WHERE id = ?")
+      .get(targetId) as unknown as { id: string; role: string } | undefined;
+    if (!target) throw new AccountError(404, "user_not_found", "user not found");
+    this.ensureCanManageAccount(actor, target);
+
+    this.db
+      .prepare("UPDATE users SET status = ?, updated_at = ? WHERE id = ?")
+      .run(input.status, this.now().toISOString(), targetId);
+    if (input.status === "disabled") {
+      this.db.prepare("DELETE FROM sessions WHERE user_id = ?").run(targetId);
+    }
+    return this.getUserById(targetId);
+  }
+
+  deleteUser(actor: AccountUser, targetId: string): void {
+    const target = this.db
+      .prepare("SELECT id, role FROM users WHERE id = ?")
+      .get(targetId) as unknown as { id: string; role: string } | undefined;
+    if (!target) throw new AccountError(404, "user_not_found", "user not found");
+    this.ensureCanManageAccount(actor, target);
+    this.db.prepare("DELETE FROM users WHERE id = ?").run(targetId);
+  }
+
   setRole(targetId: string, body: unknown): AccountUser {
     const input = requireObject(body);
     if (!isAssignableRole(input.role)) {
@@ -476,6 +518,24 @@ export class AccountService {
       .prepare("UPDATE users SET role = ?, updated_at = ? WHERE id = ?")
       .run(input.role, this.now().toISOString(), targetId);
     return this.getUserById(targetId);
+  }
+
+  private ensureCanManageAccount(
+    actor: AccountUser,
+    target: { id: string; role: string },
+  ): void {
+    if (!hasRoleAtLeast(actor.role, "admin")) {
+      throw new AccountError(403, "forbidden", "administrator role or higher required");
+    }
+    if (target.id === actor.id) {
+      throw new AccountError(403, "forbidden", "you cannot modify your own account");
+    }
+    if (target.role === "superadmin") {
+      throw new AccountError(403, "forbidden", "superadministrator accounts cannot be modified");
+    }
+    if (actor.role === "admin" && target.role !== "user") {
+      throw new AccountError(403, "forbidden", "administrators can only manage user accounts");
+    }
   }
 
   private findUserId(column: "username_lower" | "email_lower", value: string): string | undefined {
