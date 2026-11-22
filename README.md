@@ -7,9 +7,11 @@
 - 当前仅开放模块 `sympathy`，对应 OpenList 路径 `/SongPackages/Sympathy`。
 - 只扫描模块目录下的顶层文件，不递归子目录。
 - 下载与 SHA256 接口使用单个 API Key，支持 `X-API-Key` 和 `Authorization: Bearer`。
-- 账户接口支持邮箱注册、用户名/邮箱 + 密码登录、JSON 配置同步和权限组。
-- 权限组为 `admin`（管理员）、`reviewer`（审核员）、`user`（普通用户）；管理员由 `ADMIN_EMAILS` 指定。
-- 邮件接口：管理员可发布、修改、删除全员广播或指定用户的邮件；普通账户只能获取自己的邮件列表、标记已读和删除自己的副本。
+- 账户接口支持邮箱注册、用户名/邮箱 + 密码登录、修改账户信息、JSON 配置同步和权限组。
+- 权限组为 `superadmin`（超级管理员）、`admin`（管理员）、`reviewer`（审核员）、`user`（普通用户）；`ADMIN_EMAILS` 和 `SUPER_ADMIN_EMAILS` 指定注册时自动获得的角色。
+- 邮件接口：管理员只能发布、修改、删除自己发布的邮件；超级管理员可管理全部邮件；普通账户只能获取自己的邮件列表、标记已读和删除自己的副本。
+- 云资源管理接口：管理员可浏览、搜索、新建、重命名、移动、复制、删除和上传 OpenList 中的文件，操作范围限制在 `OPENLIST_BASE_PATH` 内；审核员只能浏览和操作 `/SongPackages` 下的文件。
+- 超级管理员可通过 `/api/superadmin/*` 任免管理员/审核员，并切换服务“正常运行 / 停服维护”状态。
 - 每封邮件最多在云端保留 30 天，过期后自动从数据库彻底删除。
 - 账户与邮件数据使用 Node.js 内置 SQLite 持久化，要求 Node.js >= 22.13。
 
@@ -96,11 +98,14 @@ curl http://127.0.0.1:3000/healthz
 | `OPENLIST_BASE_PATH` | 否 | `/` | local 存储在 OpenList 中的挂载路径 |
 | `OPENLIST_LOCAL_ROOT` | 否 | `/home/user000/openlist` | 该挂载对应的磁盘根目录 |
 | `OPENLIST_PUBLIC_URL` | 否 | 无 | 生成下载链接时使用的 OpenList 公网地址；优先级最高 |
-| `OPENLIST_TIMEOUT_MS` | 否 | `15000` | 单次调用 OpenList 的超时时间 |
+| `OPENLIST_TIMEOUT_MS` | 否 | `15000` | 单次调用 OpenList 的超时时间（不含文件上传） |
+| `CLOUD_UPLOAD_MAX_BYTES` | 否 | `2147483648` | 云资源管理单文件上传上限（字节），默认 2 GiB |
+| `CLOUD_TASK_TIMEOUT_MS` | 否 | `600000` | 等待 OpenList 复制/移动异步任务完成的最长时间 |
 | `HASH_CACHE_PATH` | 否 | `./data/hash-cache.json` | SHA256 缓存文件路径 |
 | `SHA256_CONCURRENCY` | 否 | `2` | 本地计算 SHA256 的并发数 |
 | `ACCOUNT_DB_PATH` | 否 | `./data/accounts.db` | 账户与邮件的 SQLite 数据库路径 |
 | `ADMIN_EMAILS` | 否 | 空 | 逗号分隔的邮箱列表；这些邮箱注册时自动成为 `admin` |
+| `SUPER_ADMIN_EMAILS` | 否 | 空 | 逗号分隔的邮箱列表；这些邮箱注册时自动成为 `superadmin`，优先级高于 `ADMIN_EMAILS` |
 | `ACCOUNT_TOKEN_TTL_DAYS` | 否 | `30` | 登录 token 有效期（天），每次使用自动顺延 |
 
 ### 获取 OpenList 全局 API Token
@@ -165,10 +170,14 @@ OPENLIST_LOCAL_ROOT=/home/user000/openlist
 | `/api/download`、`/api/sha256` | API Key |
 | `/api/account/*` | 登录后获得的账户 token |
 | `/api/mails`、`/api/mails/*` | 登录后获得的账户 token |
-| `/api/admin/mails`、`/api/admin/mails/*` | 登录后获得的账户 token，且角色必须为 `admin` |
+| `/api/admin/mails`、`/api/admin/mails/*` | 登录后获得的账户 token，且角色为 `admin` 或 `superadmin` |
+| `/api/admin/cloud/*` | 浏览、搜索、重命名、移动、删除：`reviewer` 及以上；新建目录、复制、上传：`admin` 及以上 |
+| `/api/superadmin/*` | 登录后获得的账户 token，且角色必须为 `superadmin` |
 | `/healthz` | 无需鉴权 |
 
-账户 token 不能用于下载接口，API Key 也不能用于账户或邮件接口。非管理员访问管理接口返回 `403 forbidden`。
+账户 token 不能用于下载接口，API Key 也不能用于账户、邮件或云资源接口。角色不足时返回 `403 forbidden`。
+
+停服维护开启后，`/api/download`、`/api/sha256` 返回 `503 service_maintenance`；已登录的 `user` 访问账户和邮件接口也会返回 503，`admin` 及以上不受影响。登录、注册接口仍然可用。
 
 ### API Key
 
@@ -205,7 +214,7 @@ Authorization: Bearer <token>
 - token 由服务端生成，数据库只保存其 SHA-256。
 - 默认有效期 30 天，每次使用自动顺延；无操作超过期限后失效。
 - 登出会立即撤销当前 token。
-- 账户接口失败统一返回 `401 unauthorized`。
+- token 缺失、错误或过期时返回 `401 unauthorized`。
 
 服务日志默认会对 `authorization` 和 `x-api-key` 请求头做脱敏。
 
@@ -311,7 +320,8 @@ Content-Type: application/json
 - `username`：3-32 位字母、数字或下划线，唯一（不区分大小写）。
 - `email`：唯一（不区分大小写），仅校验格式，不发送验证邮件。
 - `password`：8-256 位。
-- 邮箱出现在 `ADMIN_EMAILS` 中时角色为 `admin`，否则为 `user`。
+- 邮箱出现在 `SUPER_ADMIN_EMAILS` 中时角色为 `superadmin`；否则出现在 `ADMIN_EMAILS` 中时为 `admin`；否则为 `user`。
+- 两个列表中的邮箱不区分大小写；同一邮箱同时出现在两个列表时按超级管理员处理。
 - 注册后直接可用，无需审核。
 
 返回 `201`，同时签发登录 token：
@@ -366,6 +376,40 @@ Authorization: Bearer <token>
   }
 }
 ```
+
+### 修改账户信息
+
+```http
+PATCH /api/account/me
+Authorization: Bearer <token>
+Content-Type: application/json
+
+{
+  "username": "alice_new",
+  "email": "alice_new@example.com"
+}
+```
+
+- `username` 和 `email` 至少提供一个；规则与注册相同，且都不能与其他账户重复。
+- 修改成功后返回 `{ "user": { ... } }`，当前 token 继续有效。
+- 修改用户名或邮箱不会改变角色。
+
+### 修改密码
+
+```http
+PUT /api/account/password
+Authorization: Bearer <token>
+Content-Type: application/json
+
+{
+  "currentPassword": "password123",
+  "newPassword": "newpassword123"
+}
+```
+
+- 必须提供当前密码，错误时返回 `400 invalid_current_password`。
+- 新密码长度 8-256 位。
+- 修改成功后保留当前 token，其他已登录会话全部失效。
 
 ### 登出
 
@@ -529,17 +573,18 @@ Content-Type: application/json
 ```
 
 - 收件人通过用户名或邮箱匹配，不区分大小写；任意一个标识不存在时返回 `400 unknown_recipient`，并在 `recipient` 字段指出该标识。
-- 发布成功返回 `201`，响应为 `{ "mail": { ... } }`，其中包含 `audience` 和 `recipients`。
+- 发布成功返回 `201`，响应为 `{ "mail": { ... } }`，其中包含 `audience`、`recipients` 和发布者 `createdBy`。
 - 投递范围、收件人和有效期只在发布时确定，后续不可修改。
+- `admin` 只能管理自己发布的邮件；`superadmin` 可以管理全部邮件，包括迁移前没有发布者的历史邮件。
 
-#### 管理员获取全部邮件
+#### 管理员获取邮件
 
 ```http
 GET /api/admin/mails
 Authorization: Bearer <admin token>
 ```
 
-返回所有未过期邮件，非置顶邮件按发布时间倒序，包含 `audience` 和收件人信息：
+`admin` 只返回自己发布的未过期邮件；`superadmin` 返回全部未过期邮件。非置顶邮件按发布时间倒序，包含 `audience`、收件人信息和 `createdBy`：
 
 ```json
 {
@@ -551,6 +596,7 @@ Authorization: Bearer <admin token>
       "sender": "运营组",
       "pinned": false,
       "audience": "users",
+      "createdBy": "5f0c...",
       "recipients": [
         {"id": "5f0c...", "username": "alice", "email": "alice@example.com"},
         {"id": "7a1b...", "username": "bob", "email": "bob@example.com"}
@@ -578,6 +624,7 @@ Content-Type: application/json
 
 - 只允许修改 `title`、`content`、`sender`、`pinned`，至少提供一个字段。
 - 不能修改投递范围、收件人和有效期；需要调整时请删除后重新发布。
+- `admin` 只能修改自己发布的邮件，否则返回 `403 forbidden`；`superadmin` 不受此限制。
 - 邮件不存在或已过期时返回 `404 mail_not_found`。
 
 #### 管理员删除邮件
@@ -587,7 +634,7 @@ DELETE /api/admin/mails/{id}
 Authorization: Bearer <admin token>
 ```
 
-彻底删除邮件，所有账户的列表立即不再返回该邮件；邮件不存在或已过期时返回 `404 mail_not_found`。
+彻底删除邮件，所有账户的列表立即不再返回该邮件；`admin` 只能删除自己发布的邮件，否则返回 `403 forbidden`。邮件不存在或已过期时返回 `404 mail_not_found`。
 
 #### 过期与清理
 
@@ -595,13 +642,220 @@ Authorization: Bearer <admin token>
 - 过期邮件会被彻底删除，关联的已读/客户端删除状态一并级联删除，无法恢复。
 - 每次调用邮件接口前都会先清理过期数据；服务运行时还会每小时后台清理一次。
 
+### 云资源管理（管理员与审核员）
+
+管理员可以直接浏览和管理 `OPENLIST_BASE_PATH` 挂载内的文件，供后台管理面板使用。所有操作都经由 OpenList API 完成，配置的 OpenList 账号必须具备对应路径的读写权限。
+
+审核员也可以登入后台面板，但权限受限：
+
+- 只能浏览、搜索 `/SongPackages` 及其子目录，访问其他路径返回 `403 forbidden`。
+- 只能对文件执行重命名、移动、删除；对目录执行这些操作返回 `403 forbidden`。
+- 不能新建目录、复制或上传文件。
+- 移动文件的源目录和目标目录都必须位于 `/SongPackages` 内。
+
+下文中列出、详情、目录树、搜索、重命名、移动、删除接口的 `<admin token>` 可替换为 `<reviewer token>`，但审核员受上述限制；新建目录、复制、上传只允许 `admin` 及以上角色。
+
+通用规则：
+
+- 路径规则：接口中的路径都相对于 `OPENLIST_BASE_PATH`，以 `/` 开头，根目录为 `/`。例如 `OPENLIST_BASE_PATH=/local` 时，`/SongPackages` 实际对应 OpenList 中的 `/local/SongPackages`。
+- 包含 `..` 或跳出挂载点的路径返回 `400 invalid_path`。
+- 响应中的 `path` 是挂载内相对路径，文件 `url` 是 OpenList 直链。
+- 删除是永久操作，不会进入回收站。
+- 移动/复制遇到 OpenList 异步任务时会等待任务结束，最多等待 `CLOUD_TASK_TIMEOUT_MS`。
+
+#### 列出目录
+
+```http
+GET /api/admin/cloud/list?path=/&page=1&perPage=100&refresh=false
+Authorization: Bearer <admin token>
+```
+
+`perPage=0` 表示返回全部条目，最大 `1000`。响应示例：
+
+```json
+{
+  "path": "/",
+  "files": [
+    {
+      "name": "a.zip",
+      "path": "/a.zip",
+      "isDir": false,
+      "size": 1024,
+      "modified": "2026-01-01T00:00:00Z",
+      "created": "",
+      "type": 0,
+      "hashInfo": null,
+      "url": "https://pan.example.com/d/a.zip?sign=..."
+    }
+  ],
+  "total": 1,
+  "write": true,
+  "provider": "Local"
+}
+```
+
+#### 文件详情
+
+```http
+GET /api/admin/cloud/info?path=/a.zip
+```
+
+#### 目录树
+
+```http
+GET /api/admin/cloud/dirs?path=/
+```
+
+返回该路径下所有层级的目录（仅目录，不读取文件）。
+
+#### 搜索
+
+```http
+GET /api/admin/cloud/search?parent=/&q=keyword&scope=folder&page=1&perPage=30
+```
+
+`scope` 可为 `folder`（仅当前目录，默认）或 `recursive`（递归）。搜索依赖 OpenList 的搜索索引，索引未建立时 OpenList 会返回错误。
+
+#### 新建目录
+
+```http
+POST /api/admin/cloud/mkdir
+Authorization: Bearer <admin token>
+Content-Type: application/json
+
+{"parent": "/", "name": "incoming"}
+```
+
+#### 重命名
+
+```http
+POST /api/admin/cloud/rename
+
+{"path": "/a.zip", "name": "b.zip", "overwrite": false}
+```
+
+根目录不能重命名。
+
+#### 移动 / 复制
+
+```http
+POST /api/admin/cloud/move
+POST /api/admin/cloud/copy
+
+{
+  "srcDir": "/incoming",
+  "dstDir": "/archive",
+  "names": ["a.zip", "b.zip"],
+  "overwrite": false,
+  "skipExisting": false,
+  "merge": false
+}
+```
+
+`overwrite` 与 `skipExisting` 不能同时为 `true`。目标目录不能与源目录相同，也不能位于被移动/复制的目录内部。
+
+#### 删除
+
+```http
+POST /api/admin/cloud/remove
+
+{"dir": "/incoming", "names": ["a.zip"]}
+```
+
+#### 上传
+
+```http
+PUT /api/admin/cloud/upload?path=/incoming/a.zip&overwrite=false
+Authorization: Bearer <admin token>
+Content-Type: application/octet-stream
+Content-Length: <字节数>
+
+<原始文件内容>
+```
+
+- 请求体必须是原始二进制流，不能使用 `multipart/form-data` 或 JSON。
+- 必须提供 `Content-Length`，否则返回 `411 length_required`。
+- 单文件大小不能超过 `CLOUD_UPLOAD_MAX_BYTES`，否则返回 `413 upload_too_large`。
+- 默认不覆盖同名文件；设置 `overwrite=true` 才会覆盖。
+- 可选请求头 `X-File-Sha256` 会透传给 OpenList。
+- 服务端流式转发，不会把整个文件读入内存。
+
+```bash
+curl -X PUT \
+  -H "Authorization: Bearer <admin token>" \
+  -H "Content-Type: application/octet-stream" \
+  --data-binary @a.zip \
+  "https://api.example.com/api/admin/cloud/upload?path=/incoming/a.zip"
+```
+
+### 超级管理员
+
+超级管理员接口均要求 `superadmin` 角色。
+
+#### 用户列表
+
+```http
+GET /api/superadmin/users?q=ali&role=user&page=1&perPage=50
+Authorization: Bearer <superadmin token>
+```
+
+- `q`（或 `search`）按用户名和邮箱模糊搜索，最多 128 个字符。
+- `role` 可选 `superadmin`、`admin`、`reviewer`、`user`。
+- `perPage` 最大 200。
+- 返回 `{ users, total, page, perPage }`。
+
+#### 任免角色
+
+```http
+PATCH /api/superadmin/users/{id}/role
+Authorization: Bearer <superadmin token>
+Content-Type: application/json
+
+{"role": "admin"}
+```
+
+- `role` 只能是 `user`、`reviewer` 或 `admin`。
+- 可以任命管理员、审核员，也可以把管理员降回普通用户。
+- 不能修改任何 `superadmin` 账户的角色，否则返回 `403 forbidden`。
+- 角色变更立即生效，无需重新登录。
+- 用户不存在时返回 `404 user_not_found`。
+
+#### 服务运行状态
+
+```http
+GET /api/superadmin/service-state
+Authorization: Bearer <superadmin token>
+```
+
+```json
+{"mode": "running", "updatedAt": null}
+```
+
+```http
+PUT /api/superadmin/service-state
+Authorization: Bearer <superadmin token>
+Content-Type: application/json
+
+{"mode": "maintenance"}
+```
+
+`mode` 只能是 `running` 或 `maintenance`，状态持久化在 SQLite 中，重启后仍生效。维护模式下：
+
+- `/api/download`、`/api/sha256` 返回 `503 service_maintenance`。
+- `user` 角色访问 `/api/account/*`、`/api/mails*` 返回 503。
+- `admin`、`superadmin` 和后台管理接口不受影响。
+- 登录、注册接口保持可用，便于管理员在维护期间处理事务。
+
 ### 权限组
 
 | 角色 | 说明 |
 | --- | --- |
-| `admin` | 管理员，注册邮箱在 `ADMIN_EMAILS` 中时自动获得；可管理邮件 |
-| `reviewer` | 审核员，为后续后台面板预留 |
+| `superadmin` | 超级管理员，注册邮箱在 `SUPER_ADMIN_EMAILS` 中时自动获得；拥有管理员全部权限，可任免管理员/审核员、切换服务运行状态 |
+| `admin` | 管理员，注册邮箱在 `ADMIN_EMAILS` 中时自动获得；可管理自己发布的邮件和全部云资源 |
+| `reviewer` | 审核员，由超级管理员任命；可浏览 `/SongPackages`，并对其中文件执行重命名、移动、删除 |
 | `user` | 普通用户，默认角色；可使用账户与客户端邮件接口 |
+
+角色等级为 `user` < `reviewer` < `admin` < `superadmin`，管理接口按等级校验。
 
 ### 健康检查
 
@@ -629,20 +883,31 @@ GET /healthz
 | HTTP 状态 | `error` | 说明 |
 | --- | --- | --- |
 | 400 | `invalid_module` | `module` 缺失或不在白名单 |
-| 400 | `invalid_input` / `invalid_username` / `invalid_email` / `invalid_password` | 注册、登录或邮件参数不合法 |
+| 400 | `invalid_input` / `invalid_username` / `invalid_email` / `invalid_password` | 注册、登录、邮件或云资源参数不合法 |
 | 400 | `invalid_version` / `invalid_config` | 配置版本缺失或 `config` 缺失 |
+| 400 | `invalid_current_password` | 修改密码时当前密码错误 |
+| 400 | `invalid_role` | 角色不是 `user` / `reviewer` / `admin`（或查询参数中的角色非法） |
+| 400 | `invalid_service_mode` | 服务状态不是 `running` 或 `maintenance` |
 | 400 | `unknown_recipient` | 邮件收件人用户名或邮箱不存在，响应包含 `recipient` |
 | 400 | `invalid_json` | 请求体不是合法 JSON |
+| 400 | `invalid_path` | 云资源路径非法或超出 `OPENLIST_BASE_PATH` |
 | 401 | `unauthorized` | API Key 或账户 token 缺失、错误或已过期 |
 | 401 | `invalid_credentials` | 用户名/邮箱或密码错误 |
 | 403 | `account_disabled` | 账户已被禁用 |
-| 403 | `forbidden` | 当前账户角色不是 `admin`，无法访问邮件管理接口 |
-| 404 | `not_found` | 模块目录在 OpenList 中不存在 |
+| 403 | `forbidden` | 角色不足、修改超级管理员角色、管理他人邮件，或审核员访问 `/SongPackages` 外的路径/目录 |
+| 403 | `openlist_error` | OpenList 拒绝操作，例如配置账号没有该路径的写权限 |
+| 404 | `not_found` | 模块目录、云资源文件或目录在 OpenList 中不存在 |
 | 404 | `mail_not_found` | 邮件不存在、已过期或当前账户不可见 |
+| 404 | `user_not_found` | 超级管理员接口指定的用户不存在 |
 | 409 | `account_exists` | 用户名或邮箱已被注册 |
 | 409 | `version_conflict` | 配置版本不匹配，响应包含当前 `version` |
+| 503 | `service_maintenance` | 服务处于停服维护状态 |
+| 411 | `length_required` | 云资源上传缺少 `Content-Length` |
 | 413 | `config_too_large` / `body_too_large` | 配置超过 1 MiB 或请求体过大（邮件请求体上限 256 KiB） |
-| 502 | `openlist_error` | OpenList 不可达、登录失败或接口返回错误 |
+| 413 | `upload_too_large` | 上传文件超过 `CLOUD_UPLOAD_MAX_BYTES` |
+| 415 | `unsupported_media_type` | 云资源上传请求体不是原始二进制流 |
+| 502 | `openlist_error` | OpenList 不可达、登录失败、权限不足或接口返回错误 |
+| 504 | `openlist_error` | 等待 OpenList 异步任务超时 |
 | 502 | `hash_failed` | `hash_info` 缺失且本地文件无法读取或大小发生变化 |
 | 500 | `internal_error` | 服务内部错误 |
 
@@ -742,8 +1007,9 @@ systemctl reload nginx
 - `server_name`
 - HTTPS 证书路径，并启用 `listen 443 ssl http2`
 - 如果使用非默认端口或地址，调整 `proxy_pass`
+- 云资源上传的 `client_max_body_size`（示例为 `2048m`），需要与 `.env` 中的 `CLOUD_UPLOAD_MAX_BYTES` 保持一致；该 location 已关闭 `proxy_request_buffering`，上传会直接流式转发到服务端
 
-Nginx 示例只允许 `GET`、`POST`、`PUT` 访问 `/api/`，并为 SHA256 首次计算保留了较长的超时时间。
+Nginx 示例只允许 `GET`、`POST`、`PUT`、`PATCH`、`DELETE` 访问 `/api/`，并为 SHA256 首次计算保留了较长的超时时间。
 
 ### 5. 验证
 
@@ -911,7 +1177,10 @@ npm run dev         # 开发模式，自动重载
 - `/d/` 链接编码与 sign
 - API Key 鉴权
 - 账户注册、用户名/邮箱登录、登出和 token 失效
-- `ADMIN_EMAILS` 管理员角色
+- `ADMIN_EMAILS` / `SUPER_ADMIN_EMAILS` 角色与超级管理员任免
+- 账户资料、密码修改与其他会话失效
+- 停服维护状态与接口拦截
+- 管理员邮件归属与审核员云资源路径限制
 - 配置版本冲突、大小限制和鉴权
 - 模块白名单
 - SHA256 的 `hash_info` 优先、本地兜底、缓存复用
@@ -1008,12 +1277,10 @@ grep '^API_KEY=' .env | awk -F= '{print "API_KEY length:", length($2)}'
 - `.env` 已被 `.gitignore` 排除，不要提交或公开。
 - 生产环境务必使用 HTTPS。
 - 账户密码使用 scrypt 加盐哈希，账户 token 只保存 SHA-256；token 等同于密码，不要写入日志。
-- `ADMIN_EMAILS` 只在注册时决定角色，后续修改环境变量不会自动提升已有账户。
+- `ADMIN_EMAILS` / `SUPER_ADMIN_EMAILS` 只在注册时决定角色，后续修改环境变量不会自动提升已有账户；已有账户的角色由超级管理员在后台任免。
 - 注册接口对外开放，如需限制可在 Nginx 侧增加访问控制或自定义注册审核。
 - 定期轮换 API Key。
 - 服务默认只监听 `127.0.0.1`，不要直接暴露 Node 端口，统一走 Nginx。
 - 如需进一步限制来源，可在 Nginx 中配置 `allow` / `deny`。
 - 下载直链本身不经过本服务鉴权，若文件敏感，请在 OpenList 侧启用签名或访问控制。
 - SHA256 缓存目录只允许服务用户读写。
-#   l p s e r v e r  
- 

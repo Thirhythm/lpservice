@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
+import type { AccountRole } from "./roles.js";
 
 export const MAIL_RETENTION_DAYS = 30;
 export const MAIL_CLEANUP_INTERVAL_MS = 60 * 60 * 1000;
@@ -38,6 +39,12 @@ export interface ClientMailView extends MailView {
 export interface AdminMailView extends MailView {
   audience: MailAudience;
   recipients: MailRecipient[];
+  createdBy: string | null;
+}
+
+export interface MailActor {
+  id: string;
+  role: AccountRole;
 }
 
 export interface MailServiceOptions {
@@ -69,6 +76,10 @@ interface MailRow {
   expires_at: string;
 }
 
+interface AdminMailRow extends MailRow {
+  created_by: string | null;
+}
+
 interface MailStateRow {
   read_at: string | null;
   deleted_at: string | null;
@@ -87,7 +98,7 @@ export class MailService {
     this.now = options.now ?? (() => new Date());
   }
 
-  create(body: unknown): AdminMailView {
+  create(body: unknown, creatorId: string): AdminMailView {
     const input = requireObject(body);
     const title = requireText(input.title, "title", TITLE_MAX_LENGTH);
     const sender = requireText(input.sender, "sender", SENDER_MAX_LENGTH);
@@ -110,8 +121,8 @@ export class MailService {
       this.db
         .prepare(
           `INSERT INTO mails
-             (id, title, content, sender, pinned, audience, created_at, updated_at, expires_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+             (id, title, content, sender, pinned, audience, created_by, created_at, updated_at, expires_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         )
         .run(
           id,
@@ -120,6 +131,7 @@ export class MailService {
           sender,
           pinned ? 1 : 0,
           audience,
+          creatorId,
           timestamp,
           timestamp,
           expiresAt,
@@ -210,21 +222,25 @@ export class MailService {
       .run(mailId, userId, nowIso);
   }
 
-  listAdmin(): AdminMailView[] {
+  listAdmin(actor: MailActor): AdminMailView[] {
     this.purgeExpired();
 
+    const where = actor.role === "superadmin" ? "" : "WHERE created_by = ?";
+    const parameters = actor.role === "superadmin" ? [] : [actor.id];
     const rows = this.db
       .prepare(
-        `SELECT id, title, content, sender, pinned, audience, created_at, updated_at, expires_at
+        `SELECT id, title, content, sender, pinned, audience, created_by,
+                created_at, updated_at, expires_at
            FROM mails
+           ${where}
           ORDER BY pinned DESC, created_at DESC, id`,
       )
-      .all() as unknown as MailRow[];
+      .all(...parameters) as unknown as AdminMailRow[];
 
     return rows.map((row) => this.toAdminMail(row));
   }
 
-  update(mailId: string, body: unknown): AdminMailView {
+  update(mailId: string, body: unknown, actor: MailActor): AdminMailView {
     const input = requireObject(body);
     const columns: Array<{ name: string; value: string | number }> = [];
 
@@ -255,9 +271,8 @@ export class MailService {
     }
 
     this.purgeExpired();
-    if (!this.mailExists(mailId)) {
-      throw mailNotFound();
-    }
+    const owner = this.getMailOwner(mailId);
+    this.ensureCanManage(owner.created_by, actor);
 
     const assignments = columns.map((column) => `${column.name} = ?`).join(", ");
     this.db
@@ -267,12 +282,11 @@ export class MailService {
     return this.getAdminMail(mailId);
   }
 
-  delete(mailId: string): void {
+  delete(mailId: string, actor: MailActor): void {
     this.purgeExpired();
-    const result = this.db.prepare("DELETE FROM mails WHERE id = ?").run(mailId);
-    if (Number(result.changes) === 0) {
-      throw mailNotFound();
-    }
+    const owner = this.getMailOwner(mailId);
+    this.ensureCanManage(owner.created_by, actor);
+    this.db.prepare("DELETE FROM mails WHERE id = ?").run(mailId);
   }
 
   purgeExpired(reference: Date = this.now()): number {
@@ -302,29 +316,43 @@ export class MailService {
       .get(userId, mailId, nowIso, userId) as unknown as MailStateRow | undefined;
   }
 
-  private mailExists(mailId: string): boolean {
-    const row = this.db.prepare("SELECT 1 FROM mails WHERE id = ?").get(mailId);
-    return row !== undefined;
+  private getMailOwner(mailId: string): { created_by: string | null } {
+    const row = this.db
+      .prepare("SELECT created_by FROM mails WHERE id = ?")
+      .get(mailId) as unknown as { created_by: string | null } | undefined;
+    if (!row) throw mailNotFound();
+    return row;
+  }
+
+  private ensureCanManage(createdBy: string | null, actor: MailActor): void {
+    if (actor.role === "superadmin" || createdBy === actor.id) return;
+    throw new MailError(
+      403,
+      "forbidden",
+      "you can only manage mails you created",
+    );
   }
 
   private getAdminMail(mailId: string): AdminMailView {
     const row = this.db
       .prepare(
-        `SELECT id, title, content, sender, pinned, audience, created_at, updated_at, expires_at
+        `SELECT id, title, content, sender, pinned, audience, created_by,
+                created_at, updated_at, expires_at
            FROM mails
           WHERE id = ?`,
       )
-      .get(mailId) as unknown as MailRow | undefined;
+      .get(mailId) as unknown as AdminMailRow | undefined;
     if (!row) throw mailNotFound();
     return this.toAdminMail(row);
   }
 
-  private toAdminMail(row: MailRow): AdminMailView {
+  private toAdminMail(row: AdminMailRow): AdminMailView {
     return {
       ...toMailView(row),
       audience: row.audience as MailAudience,
       recipients:
         row.audience === "users" ? this.getRecipients(row.id) : [],
+      createdBy: row.created_by,
     };
   }
 

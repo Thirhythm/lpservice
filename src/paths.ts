@@ -45,6 +45,29 @@ export function resolveLocalPath(localRoot: string, basePath: string, openlistPa
   return resolved;
 }
 
+export const ENTRY_NAME_MAX_BYTES = 255;
+
+export function resolveCloudOpenlistPath(basePath: string, raw: unknown): string {
+  const value = typeof raw === "string" ? raw : "";
+  return joinOpenlistPath(basePath, normalizeOpenlistPath(value));
+}
+
+export function cloudDisplayPath(basePath: string, openlistPath: string): string {
+  return stripOpenlistBasePath(basePath, openlistPath);
+}
+
+export function isValidEntryName(name: string): boolean {
+  if (name === "" || name === "." || name === "..") return false;
+  if (/[/\\\u0000-\u001f\u007f]/.test(name)) return false;
+  return Buffer.byteLength(name, "utf8") <= ENTRY_NAME_MAX_BYTES;
+}
+
+export function parentOpenlistPath(openlistPath: string): string {
+  const normalized = normalizeOpenlistPath(openlistPath);
+  const index = normalized.lastIndexOf("/");
+  return index <= 0 ? "/" : normalized.slice(0, index);
+}
+
 export function encodeOpenlistPath(openlistPath: string): string {
   return normalizeOpenlistPath(openlistPath)
     .split("/")

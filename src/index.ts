@@ -1,10 +1,12 @@
 import { AccountService } from "./accounts.js";
 import { buildApp } from "./app.js";
+import { CloudService } from "./cloud.js";
 import { loadConfig } from "./config.js";
 import { openDatabase } from "./database.js";
 import { HashCache } from "./hash.js";
 import { MAIL_CLEANUP_INTERVAL_MS, MailService } from "./mails.js";
 import { OpenListClient } from "./openlist.js";
+import { ServiceStateStore } from "./service-state.js";
 import { Sha256Service } from "./sha256.js";
 
 const config = loadConfig();
@@ -33,12 +35,30 @@ const sha256 = new Sha256Service({
 const accounts = new AccountService({
   db,
   adminEmails: config.accounts.adminEmails,
+  superAdminEmails: config.accounts.superAdminEmails,
   tokenTtlDays: config.accounts.tokenTtlDays,
 });
 
+const serviceState = new ServiceStateStore({ db });
+
 const mails = new MailService({ db });
 
-const app = await buildApp({ config, openlist, sha256, accounts, mails });
+const cloud = new CloudService({
+  openlist,
+  basePath: config.openlist.basePath,
+  uploadMaxBytes: config.cloud.uploadMaxBytes,
+  taskTimeoutMs: config.cloud.taskTimeoutMs,
+});
+
+const app = await buildApp({
+  config,
+  openlist,
+  sha256,
+  accounts,
+  mails,
+  cloud,
+  serviceState,
+});
 
 const mailCleanupTimer = setInterval(() => {
   try {

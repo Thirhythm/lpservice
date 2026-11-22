@@ -2,20 +2,26 @@ import Fastify, { type FastifyInstance } from "fastify";
 import { AccountError, type AccountService } from "./accounts.js";
 import { registerAccountRoutes } from "./account-routes.js";
 import { createApiKeyGuard } from "./auth.js";
+import { CloudError, type CloudService } from "./cloud.js";
+import { registerCloudRoutes } from "./cloud-routes.js";
 import type { Config } from "./config.js";
 import { registerMailRoutes } from "./mail-routes.js";
 import { MailError, type MailService } from "./mails.js";
 import { ModuleError, resolveModule } from "./modules.js";
-import { OpenListError, type OpenListApi } from "./openlist.js";
+import { OpenListError, type OpenListCloudApi } from "./openlist.js";
 import { buildDownloadUrl, displayOpenlistPath, joinOpenlistPath } from "./paths.js";
+import type { ServiceStateStore } from "./service-state.js";
 import { HashComputationError, type Sha256Service } from "./sha256.js";
+import { registerSuperAdminRoutes } from "./superadmin-routes.js";
 
 export interface AppDependencies {
   config: Config;
-  openlist: OpenListApi;
+  openlist: OpenListCloudApi;
   sha256: Sha256Service;
   accounts: AccountService;
   mails: MailService;
+  cloud: CloudService;
+  serviceState: ServiceStateStore;
 }
 
 interface ModuleQuery {
@@ -23,7 +29,8 @@ interface ModuleQuery {
 }
 
 export async function buildApp(dependencies: AppDependencies): Promise<FastifyInstance> {
-  const { config, openlist, sha256, accounts, mails } = dependencies;
+  const { config, openlist, sha256, accounts, mails, cloud, serviceState } =
+    dependencies;
   const app = Fastify({
     logger: {
       level: process.env.LOG_LEVEL ?? "info",
@@ -36,12 +43,20 @@ export async function buildApp(dependencies: AppDependencies): Promise<FastifyIn
     requestTimeout: 0,
   });
 
-  const guard = createApiKeyGuard(config.apiKey);
+  const guard = createApiKeyGuard(config.apiKey, serviceState);
+
+  // Cloud uploads stream raw binary bodies straight to OpenList instead of
+  // buffering them in memory.
+  app.addContentTypeParser("*", (_request, payload, done) => {
+    done(null, payload);
+  });
 
   app.get("/healthz", async () => ({ status: "ok" }));
 
-  registerAccountRoutes(app, accounts);
-  registerMailRoutes(app, accounts, mails);
+  registerAccountRoutes(app, accounts, serviceState);
+  registerMailRoutes(app, accounts, mails, serviceState);
+  registerCloudRoutes(app, accounts, cloud, serviceState, config.cloud.uploadMaxBytes);
+  registerSuperAdminRoutes(app, accounts, serviceState);
 
   app.get("/api/download", { preHandler: guard }, async (request, reply) => {
     reply.header("Cache-Control", "no-store");
@@ -115,9 +130,9 @@ export async function buildApp(dependencies: AppDependencies): Promise<FastifyIn
       return reply.code(400).send({ error: "invalid_module", message: error.message });
     }
     if (error instanceof OpenListError) {
-      const notFound = error.status === 404;
-      return reply.code(notFound ? 404 : 502).send({
-        error: notFound ? "not_found" : "openlist_error",
+      const status = error.status >= 400 && error.status <= 599 ? error.status : 502;
+      return reply.code(status).send({
+        error: status === 404 ? "not_found" : "openlist_error",
         message: error.message,
       });
     }
@@ -134,6 +149,11 @@ export async function buildApp(dependencies: AppDependencies): Promise<FastifyIn
       return reply
         .code(error.statusCode)
         .send({ error: error.code, message: error.message, ...error.details });
+    }
+    if (error instanceof CloudError) {
+      return reply
+        .code(error.statusCode)
+        .send({ error: error.code, message: error.message });
     }
     const errorCode = (error as { code?: unknown } | null)?.code;
     if (errorCode === "FST_ERR_CTP_BODY_TOO_LARGE") {

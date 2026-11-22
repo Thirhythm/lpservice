@@ -1,6 +1,8 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
-import { AccountError, type AccountService, type AccountUser } from "./accounts.js";
+import { type AccountService, type AccountUser, type AccountRole } from "./accounts.js";
 import { parseBearerToken } from "./auth.js";
+import { hasRoleAtLeast } from "./roles.js";
+import type { ServiceStateStore } from "./service-state.js";
 
 declare module "fastify" {
   interface FastifyRequest {
@@ -11,8 +13,12 @@ declare module "fastify" {
 
 const CONFIG_BODY_LIMIT = 2 * 1024 * 1024;
 
-export function registerAccountRoutes(app: FastifyInstance, accounts: AccountService): void {
-  const guard = createAccountGuard(accounts);
+export function registerAccountRoutes(
+  app: FastifyInstance,
+  accounts: AccountService,
+  serviceState: ServiceStateStore,
+): void {
+  const guard = createAccountGuard(accounts, serviceState);
 
   app.post("/api/account/register", async (request, reply) => {
     reply.header("Cache-Control", "no-store");
@@ -35,6 +41,23 @@ export function registerAccountRoutes(app: FastifyInstance, accounts: AccountSer
     return { user: request.account };
   });
 
+  app.patch("/api/account/me", { preHandler: guard }, async (request, reply) => {
+    reply.header("Cache-Control", "no-store");
+    return {
+      user: accounts.updateProfile((request.account as AccountUser).id, request.body),
+    };
+  });
+
+  app.put("/api/account/password", { preHandler: guard }, async (request, reply) => {
+    reply.header("Cache-Control", "no-store");
+    await accounts.changePassword(
+      (request.account as AccountUser).id,
+      request.accountToken as string,
+      request.body,
+    );
+    return { ok: true };
+  });
+
   app.get("/api/account/config", { preHandler: guard }, async (request, reply) => {
     reply.header("Cache-Control", "no-store");
     return accounts.getConfig((request.account as AccountUser).id);
@@ -50,7 +73,23 @@ export function registerAccountRoutes(app: FastifyInstance, accounts: AccountSer
   );
 }
 
-export function createAccountGuard(accounts: AccountService) {
+export function requireRole(minimum: AccountRole) {
+  return async function roleGuard(
+    request: FastifyRequest,
+    reply: FastifyReply,
+  ): Promise<void> {
+    if (!request.account || !hasRoleAtLeast(request.account.role, minimum)) {
+      await reply
+        .code(403)
+        .send({ error: "forbidden", message: `${minimum} role or higher required` });
+    }
+  };
+}
+
+export function createAccountGuard(
+  accounts: AccountService,
+  serviceState: ServiceStateStore,
+) {
   return async function accountGuard(
     request: FastifyRequest,
     reply: FastifyReply,
@@ -62,6 +101,13 @@ export function createAccountGuard(accounts: AccountService) {
         .code(401)
         .header("WWW-Authenticate", 'Bearer realm="lpserver"')
         .send({ error: "unauthorized", message: "missing or invalid account token" });
+      return;
+    }
+    if (serviceState.isMaintenance() && user.role === "user") {
+      await reply
+        .code(503)
+        .header("Cache-Control", "no-store")
+        .send({ error: "service_maintenance", message: "service is under maintenance" });
       return;
     }
     request.account = user;

@@ -2,6 +2,11 @@ import { createHash, randomBytes, randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import { hashPassword, verifyPassword } from "./password.js";
 import {
+  isAccountRole,
+  isAssignableRole,
+  type AccountRole,
+} from "./roles.js";
+import {
   isValidEmail,
   isValidPassword,
   isValidUsername,
@@ -9,11 +14,12 @@ import {
   normalizeUsername,
 } from "./validation.js";
 
+export type { AccountRole } from "./roles.js";
+
 export const CONFIG_MAX_BYTES = 1024 * 1024;
 
 const TOKEN_BYTES = 32;
 
-export type AccountRole = "admin" | "reviewer" | "user";
 export type AccountStatus = "active" | "disabled";
 
 export interface AccountUser {
@@ -41,8 +47,23 @@ export interface ConfigDocument {
 export interface AccountServiceOptions {
   db: DatabaseSync;
   adminEmails: ReadonlySet<string>;
+  superAdminEmails: ReadonlySet<string>;
   tokenTtlDays: number;
   now?: () => Date;
+}
+
+export interface ListUsersParams {
+  search?: string;
+  role?: AccountRole;
+  page: number;
+  perPage: number;
+}
+
+export interface ListUsersResult {
+  users: AccountUser[];
+  total: number;
+  page: number;
+  perPage: number;
 }
 
 export class AccountError extends Error {
@@ -84,12 +105,14 @@ interface ConfigRow {
 export class AccountService {
   private readonly db: DatabaseSync;
   private readonly adminEmails: ReadonlySet<string>;
+  private readonly superAdminEmails: ReadonlySet<string>;
   private readonly tokenTtlMs: number;
   private readonly now: () => Date;
 
   constructor(options: AccountServiceOptions) {
     this.db = options.db;
     this.adminEmails = options.adminEmails;
+    this.superAdminEmails = options.superAdminEmails;
     this.tokenTtlMs = options.tokenTtlDays * 86_400_000;
     this.now = options.now ?? (() => new Date());
   }
@@ -129,7 +152,11 @@ export class AccountService {
     const passwordHash = await hashPassword(password);
     const id = randomUUID();
     const timestamp = this.now().toISOString();
-    const role: AccountRole = this.adminEmails.has(emailLower) ? "admin" : "user";
+    const role: AccountRole = this.superAdminEmails.has(emailLower)
+      ? "superadmin"
+      : this.adminEmails.has(emailLower)
+        ? "admin"
+        : "user";
 
     try {
       this.db
@@ -275,6 +302,182 @@ export class AccountService {
     return { version: nextVersion, config: input.config, updatedAt: timestamp };
   }
 
+  updateProfile(userId: string, body: unknown): AccountUser {
+    const input = requireObject(body);
+    const hasUsername = Object.hasOwn(input, "username");
+    const hasEmail = Object.hasOwn(input, "email");
+    if (!hasUsername && !hasEmail) {
+      throw new AccountError(400, "invalid_input", "username or email is required");
+    }
+
+    const assignments: string[] = [];
+    const values: string[] = [];
+    if (hasUsername) {
+      const username = requireString(input.username, "username").trim();
+      if (!isValidUsername(username)) {
+        throw new AccountError(
+          400,
+          "invalid_username",
+          "username must be 3-32 characters of letters, digits or underscore",
+        );
+      }
+      const usernameLower = normalizeUsername(username);
+      const existing = this.findUserId("username_lower", usernameLower);
+      if (existing && existing !== userId) {
+        throw new AccountError(409, "account_exists", "username is already taken");
+      }
+      assignments.push("username = ?", "username_lower = ?");
+      values.push(username, usernameLower);
+    }
+    if (hasEmail) {
+      const email = requireString(input.email, "email").trim();
+      if (!isValidEmail(email)) {
+        throw new AccountError(400, "invalid_email", "email is not a valid address");
+      }
+      const emailLower = normalizeEmail(email);
+      const existing = this.findUserId("email_lower", emailLower);
+      if (existing && existing !== userId) {
+        throw new AccountError(409, "account_exists", "email is already registered");
+      }
+      assignments.push("email = ?", "email_lower = ?");
+      values.push(email, emailLower);
+    }
+
+    assignments.push("updated_at = ?");
+    values.push(this.now().toISOString(), userId);
+    try {
+      this.db
+        .prepare(`UPDATE users SET ${assignments.join(", ")} WHERE id = ?`)
+        .run(...values);
+    } catch (error) {
+      if (isUniqueViolation(error)) {
+        throw new AccountError(409, "account_exists", "username or email is already registered");
+      }
+      throw error;
+    }
+
+    return this.getUserById(userId);
+  }
+
+  async changePassword(userId: string, currentToken: string, body: unknown): Promise<void> {
+    const input = requireObject(body);
+    const currentPassword = requireString(input.currentPassword, "currentPassword");
+    const newPassword = requireString(input.newPassword, "newPassword");
+    if (currentPassword.length > 256) {
+      throw new AccountError(
+        400,
+        "invalid_current_password",
+        "current password is incorrect",
+      );
+    }
+    if (!isValidPassword(newPassword)) {
+      throw new AccountError(
+        400,
+        "invalid_password",
+        "new password must be 8-256 characters",
+      );
+    }
+
+    const row = this.db
+      .prepare("SELECT password_hash FROM users WHERE id = ?")
+      .get(userId) as unknown as { password_hash: string } | undefined;
+    if (!row) throw new AccountError(404, "user_not_found", "user not found");
+
+    const valid = await verifyPassword(currentPassword, row.password_hash);
+    if (!valid) {
+      throw new AccountError(
+        400,
+        "invalid_current_password",
+        "current password is incorrect",
+      );
+    }
+
+    const passwordHash = await hashPassword(newPassword);
+    this.db
+      .prepare("UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ?")
+      .run(passwordHash, this.now().toISOString(), userId);
+    this.db
+      .prepare("DELETE FROM sessions WHERE user_id = ? AND token_hash != ?")
+      .run(userId, hashToken(currentToken));
+  }
+
+  listUsers(params: ListUsersParams): ListUsersResult {
+    const page = requirePageNumber(params.page, "page", Number.MAX_SAFE_INTEGER);
+    const perPage = requirePageNumber(params.perPage, "perPage", 200);
+    const search = params.search?.trim();
+    if (search !== undefined && search.length > 128) {
+      throw new AccountError(400, "invalid_input", "search must not exceed 128 characters");
+    }
+    if (params.role !== undefined && !isAccountRole(params.role)) {
+      throw new AccountError(
+        400,
+        "invalid_role",
+        "role must be superadmin, admin, reviewer or user",
+      );
+    }
+
+    const conditions: string[] = [];
+    const values: string[] = [];
+    if (search) {
+      const pattern = `%${escapeLike(search.toLowerCase())}%`;
+      conditions.push(
+        "(username_lower LIKE ? ESCAPE '\\' OR email_lower LIKE ? ESCAPE '\\')",
+      );
+      values.push(pattern, pattern);
+    }
+    if (params.role !== undefined) {
+      conditions.push("role = ?");
+      values.push(params.role);
+    }
+    const where = conditions.length > 0 ? `WHERE ${conditions.join(" AND ")}` : "";
+
+    const totalRow = this.db
+      .prepare(`SELECT COUNT(*) AS count FROM users ${where}`)
+      .get(...values) as unknown as { count: number };
+    const rows = this.db
+      .prepare(
+        `SELECT id, username, email, role, status, created_at, updated_at
+           FROM users ${where}
+          ORDER BY username_lower
+          LIMIT ? OFFSET ?`,
+      )
+      .all(...values, perPage, (page - 1) * perPage) as unknown as UserRow[];
+
+    return {
+      users: rows.map(toAccountUser),
+      total: totalRow.count,
+      page,
+      perPage,
+    };
+  }
+
+  setRole(targetId: string, body: unknown): AccountUser {
+    const input = requireObject(body);
+    if (!isAssignableRole(input.role)) {
+      throw new AccountError(
+        400,
+        "invalid_role",
+        "role must be user, reviewer or admin",
+      );
+    }
+    const target = this.db
+      .prepare("SELECT id, role FROM users WHERE id = ?")
+      .get(targetId) as unknown as { id: string; role: string } | undefined;
+    if (!target) throw new AccountError(404, "user_not_found", "user not found");
+    if (target.role === "superadmin") {
+      throw new AccountError(
+        403,
+        "forbidden",
+        "superadministrator roles cannot be changed",
+      );
+    }
+
+    this.db
+      .prepare("UPDATE users SET role = ?, updated_at = ? WHERE id = ?")
+      .run(input.role, this.now().toISOString(), targetId);
+    return this.getUserById(targetId);
+  }
+
   private findUserId(column: "username_lower" | "email_lower", value: string): string | undefined {
     const row = this.db
       .prepare(`SELECT id FROM users WHERE ${column} = ?`)
@@ -335,6 +538,21 @@ function requireString(value: unknown, field: string): string {
     throw new AccountError(400, "invalid_input", `${field} is required`);
   }
   return value;
+}
+
+function requirePageNumber(value: number, field: string, max: number): number {
+  if (!Number.isSafeInteger(value) || value < 1 || value > max) {
+    throw new AccountError(
+      400,
+      "invalid_input",
+      `${field} must be an integer between 1 and ${max}`,
+    );
+  }
+  return value;
+}
+
+function escapeLike(value: string): string {
+  return value.replaceAll("\\", "\\\\").replaceAll("%", "\\%").replaceAll("_", "\\_");
 }
 
 function isUniqueViolation(error: unknown): boolean {

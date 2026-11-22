@@ -7,33 +7,18 @@ import path from "node:path";
 import test from "node:test";
 import { buildApp } from "../src/app.js";
 import { AccountService } from "../src/accounts.js";
+import { CloudService } from "../src/cloud.js";
 import type { Config } from "../src/config.js";
 import { openDatabase } from "../src/database.js";
 import { HashCache } from "../src/hash.js";
 import { MailService } from "../src/mails.js";
-import type { OpenListApi, OpenListFileObject } from "../src/openlist.js";
+import type { OpenListFileObject } from "../src/openlist.js";
+import { ServiceStateStore } from "../src/service-state.js";
 import { Sha256Service } from "../src/sha256.js";
+import { FakeOpenList } from "./fake-openlist.js";
 
 const API_KEY = "test-key-0123456789abcdef0123456789abcdef";
 const HELLO_SHA256 = "b94d27b9934d3e08a52e52d7da7dabfac484efe37a5380ee9088f7ace2efcde9";
-
-class FakeOpenList implements OpenListApi {
-  lastPath = "";
-
-  constructor(
-    public files: OpenListFileObject[],
-    public siteUrl = "https://pan.example.com",
-  ) {}
-
-  async listFiles(openlistPath: string): Promise<OpenListFileObject[]> {
-    this.lastPath = openlistPath;
-    return this.files;
-  }
-
-  async getSiteUrl(): Promise<string> {
-    return this.siteUrl;
-  }
-}
 
 interface HarnessOptions {
   files?: OpenListFileObject[];
@@ -59,7 +44,12 @@ async function createHarness(options: HarnessOptions = {}) {
     accounts: {
       dbPath: path.join(directory, "data", "accounts.db"),
       adminEmails: new Set<string>(),
+      superAdminEmails: new Set<string>(),
       tokenTtlDays: 30,
+    },
+    cloud: {
+      uploadMaxBytes: 1024 * 1024,
+      taskTimeoutMs: 1000,
     },
     hashCachePath: cachePath,
     sha256Concurrency: 2,
@@ -78,10 +68,26 @@ async function createHarness(options: HarnessOptions = {}) {
   const accounts = new AccountService({
     db,
     adminEmails: config.accounts.adminEmails,
+    superAdminEmails: config.accounts.superAdminEmails,
     tokenTtlDays: config.accounts.tokenTtlDays,
   });
   const mails = new MailService({ db });
-  const app = await buildApp({ config, openlist, sha256, accounts, mails });
+  const cloud = new CloudService({
+    openlist,
+    basePath: config.openlist.basePath,
+    uploadMaxBytes: config.cloud.uploadMaxBytes,
+    taskTimeoutMs: config.cloud.taskTimeoutMs,
+  });
+  const serviceState = new ServiceStateStore({ db });
+  const app = await buildApp({
+    config,
+    openlist,
+    sha256,
+    accounts,
+    mails,
+    cloud,
+    serviceState,
+  });
 
   return {
     app,

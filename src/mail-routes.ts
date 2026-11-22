@@ -1,15 +1,17 @@
-import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
-import { createAccountGuard } from "./account-routes.js";
+import type { FastifyInstance } from "fastify";
+import { createAccountGuard, requireRole } from "./account-routes.js";
 import type { AccountService, AccountUser } from "./accounts.js";
-import { MAIL_BODY_LIMIT, type MailService } from "./mails.js";
+import { MAIL_BODY_LIMIT, type MailActor, type MailService } from "./mails.js";
+import type { ServiceStateStore } from "./service-state.js";
 
 export function registerMailRoutes(
   app: FastifyInstance,
   accounts: AccountService,
   mails: MailService,
+  serviceState: ServiceStateStore,
 ): void {
-  const guard = createAccountGuard(accounts);
-  const adminGuard = [guard, requireAdmin];
+  const guard = createAccountGuard(accounts, serviceState);
+  const adminGuard = [guard, requireRole("admin")];
 
   app.get("/api/mails", { preHandler: guard }, async (request, reply) => {
     reply.header("Cache-Control", "no-store");
@@ -38,13 +40,14 @@ export function registerMailRoutes(
     { preHandler: adminGuard, bodyLimit: MAIL_BODY_LIMIT },
     async (request, reply) => {
       reply.header("Cache-Control", "no-store");
-      return reply.code(201).send({ mail: mails.create(request.body) });
+      const user = request.account as MailActor;
+      return reply.code(201).send({ mail: mails.create(request.body, user.id) });
     },
   );
 
-  app.get("/api/admin/mails", { preHandler: adminGuard }, async (_request, reply) => {
+  app.get("/api/admin/mails", { preHandler: adminGuard }, async (request, reply) => {
     reply.header("Cache-Control", "no-store");
-    return { mails: mails.listAdmin() };
+    return { mails: mails.listAdmin(request.account as MailActor) };
   });
 
   app.patch(
@@ -53,22 +56,14 @@ export function registerMailRoutes(
     async (request, reply) => {
       reply.header("Cache-Control", "no-store");
       const mailId = (request.params as { id: string }).id;
-      return { mail: mails.update(mailId, request.body) };
+      return { mail: mails.update(mailId, request.body, request.account as MailActor) };
     },
   );
 
   app.delete("/api/admin/mails/:id", { preHandler: adminGuard }, async (request, reply) => {
     reply.header("Cache-Control", "no-store");
     const mailId = (request.params as { id: string }).id;
-    mails.delete(mailId);
+    mails.delete(mailId, request.account as MailActor);
     return { ok: true };
   });
-}
-
-async function requireAdmin(request: FastifyRequest, reply: FastifyReply): Promise<void> {
-  if (request.account?.role !== "admin") {
-    await reply
-      .code(403)
-      .send({ error: "forbidden", message: "admin role required" });
-  }
 }

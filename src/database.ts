@@ -2,21 +2,23 @@ import { mkdirSync } from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
-export const SCHEMA_VERSION = 2;
+export const SCHEMA_VERSION = 3;
 
-const SCHEMA = `
-CREATE TABLE IF NOT EXISTS users (
+const USERS_COLUMNS = `
   id TEXT PRIMARY KEY,
   username TEXT NOT NULL,
   username_lower TEXT NOT NULL UNIQUE,
   email TEXT NOT NULL,
   email_lower TEXT NOT NULL UNIQUE,
   password_hash TEXT NOT NULL,
-  role TEXT NOT NULL CHECK (role IN ('admin', 'reviewer', 'user')),
+  role TEXT NOT NULL CHECK (role IN ('superadmin', 'admin', 'reviewer', 'user')),
   status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'disabled')),
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL
-);
+`;
+
+const SCHEMA = `
+CREATE TABLE IF NOT EXISTS users (${USERS_COLUMNS});
 
 CREATE TABLE IF NOT EXISTS sessions (
   token_hash TEXT PRIMARY KEY,
@@ -43,6 +45,7 @@ CREATE TABLE IF NOT EXISTS mails (
   sender TEXT NOT NULL,
   pinned INTEGER NOT NULL DEFAULT 0 CHECK (pinned IN (0, 1)),
   audience TEXT NOT NULL CHECK (audience IN ('all', 'users')),
+  created_by TEXT REFERENCES users(id) ON DELETE SET NULL,
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL,
   expires_at TEXT NOT NULL
@@ -67,6 +70,12 @@ CREATE TABLE IF NOT EXISTS mail_states (
 );
 
 CREATE INDEX IF NOT EXISTS idx_mail_states_user ON mail_states(user_id);
+
+CREATE TABLE IF NOT EXISTS settings (
+  key TEXT PRIMARY KEY,
+  value TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
 `;
 
 export function openDatabase(dbPath: string): DatabaseSync {
@@ -92,8 +101,52 @@ function migrate(db: DatabaseSync): void {
       `database schema version ${current} is newer than supported version ${SCHEMA_VERSION}`,
     );
   }
+  rebuildUsersForSuperAdmin(db);
   db.exec(SCHEMA);
+  addMailCreatorColumn(db);
   if (current < SCHEMA_VERSION) {
     db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
   }
+}
+
+function rebuildUsersForSuperAdmin(db: DatabaseSync): void {
+  const existing = db
+    .prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'users'")
+    .get() as unknown as { sql: string } | undefined;
+  if (!existing || existing.sql.includes("'superadmin'")) return;
+
+  db.exec("PRAGMA foreign_keys = OFF");
+  try {
+    db.exec("DROP TABLE IF EXISTS users_v3");
+    db.exec("BEGIN IMMEDIATE");
+    try {
+      db.exec(`CREATE TABLE users_v3 (${USERS_COLUMNS})`);
+      db.exec(
+        `INSERT INTO users_v3
+           (id, username, username_lower, email, email_lower, password_hash, role, status, created_at, updated_at)
+         SELECT
+           id, username, username_lower, email, email_lower, password_hash, role, status, created_at, updated_at
+           FROM users`,
+      );
+      db.exec("DROP TABLE users");
+      db.exec("ALTER TABLE users_v3 RENAME TO users");
+      db.exec("COMMIT");
+    } catch (error) {
+      db.exec("ROLLBACK");
+      throw error;
+    }
+  } finally {
+    db.exec("PRAGMA foreign_keys = ON");
+  }
+}
+
+function addMailCreatorColumn(db: DatabaseSync): void {
+  const columns = db.prepare("PRAGMA table_info(mails)").all() as unknown as Array<{
+    name: string;
+  }>;
+  if (columns.length === 0) return;
+  if (columns.some((column) => column.name === "created_by")) return;
+  db.exec(
+    "ALTER TABLE mails ADD COLUMN created_by TEXT REFERENCES users(id) ON DELETE SET NULL",
+  );
 }

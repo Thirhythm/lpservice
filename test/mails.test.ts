@@ -6,28 +6,22 @@ import path from "node:path";
 import test from "node:test";
 import { AccountService } from "../src/accounts.js";
 import { buildApp } from "../src/app.js";
+import { CloudService } from "../src/cloud.js";
 import type { Config } from "../src/config.js";
 import { openDatabase } from "../src/database.js";
 import { HashCache } from "../src/hash.js";
 import { MailService } from "../src/mails.js";
-import type { OpenListApi, OpenListFileObject } from "../src/openlist.js";
+import { ServiceStateStore } from "../src/service-state.js";
 import { Sha256Service } from "../src/sha256.js";
+import { FakeOpenList } from "./fake-openlist.js";
 
 const API_KEY = "test-key-0123456789abcdef0123456789abcdef";
 const PASSWORD = "password123";
 
-class FakeOpenList implements OpenListApi {
-  async listFiles(): Promise<OpenListFileObject[]> {
-    return [];
-  }
-
-  async getSiteUrl(): Promise<string> {
-    return "https://pan.example.com";
-  }
-}
-
 interface HarnessOptions {
   now?: () => Date;
+  adminEmails?: string[];
+  superAdminEmails?: string[];
 }
 
 async function createHarness(options: HarnessOptions = {}) {
@@ -44,8 +38,13 @@ async function createHarness(options: HarnessOptions = {}) {
     },
     accounts: {
       dbPath: ":memory:",
-      adminEmails: new Set(["boss@example.com"]),
+      adminEmails: new Set(options.adminEmails ?? ["boss@example.com"]),
+      superAdminEmails: new Set(options.superAdminEmails ?? []),
       tokenTtlDays: 365,
+    },
+    cloud: {
+      uploadMaxBytes: 1024 * 1024,
+      taskTimeoutMs: 1000,
     },
     hashCachePath: path.join(tmpdir(), "lpserver-mail-test-cache.json"),
     sha256Concurrency: 1,
@@ -61,16 +60,27 @@ async function createHarness(options: HarnessOptions = {}) {
   const accounts = new AccountService({
     db,
     adminEmails: config.accounts.adminEmails,
+    superAdminEmails: config.accounts.superAdminEmails,
     tokenTtlDays: config.accounts.tokenTtlDays,
     now: options.now,
   });
   const mails = new MailService({ db, now: options.now });
+  const openlist = new FakeOpenList();
+  const cloud = new CloudService({
+    openlist,
+    basePath: config.openlist.basePath,
+    uploadMaxBytes: config.cloud.uploadMaxBytes,
+    taskTimeoutMs: config.cloud.taskTimeoutMs,
+  });
+  const serviceState = new ServiceStateStore({ db });
   const app = await buildApp({
     config,
-    openlist: new FakeOpenList(),
+    openlist,
     sha256,
     accounts,
     mails,
+    cloud,
+    serviceState,
   });
 
   return {
@@ -289,6 +299,138 @@ test("admin publishes broadcast mail; clients read and delete their own copy", a
   });
   assert.equal(missingRead.statusCode, 404);
   assert.equal((missingRead.json() as { error: string }).error, "mail_not_found");
+});
+
+test("admins manage only their own mails while superadmin manages all", async (t) => {
+  const harness = await createHarness({
+    adminEmails: ["boss@example.com", "second@example.com"],
+    superAdminEmails: ["root@example.com"],
+  });
+  t.after(() => harness.close());
+
+  const boss = await register(harness, "boss", "boss@example.com");
+  const second = await register(harness, "second", "second@example.com");
+  const root = await register(harness, "root", "root@example.com");
+  const user = await register(harness, "alice", "alice@example.com");
+
+  const bossMail = await createMail(harness, boss.token, {
+    title: "boss mail",
+    sender: "运营组",
+    content: "only boss",
+  });
+  assert.equal(bossMail.statusCode, 201, bossMail.body);
+  const bossMailBody = (bossMail.json() as { mail: MailBody & { createdBy: string | null } })
+    .mail;
+  assert.equal(bossMailBody.createdBy, boss.user.id);
+
+  const secondMail = await createMail(harness, second.token, {
+    title: "second mail",
+    sender: "运营组",
+    content: "only second",
+  });
+  assert.equal(secondMail.statusCode, 201, secondMail.body);
+  const secondMailId = (secondMail.json() as { mail: MailBody }).mail.id;
+
+  const rootMail = await createMail(harness, root.token, {
+    title: "root mail",
+    sender: "系统",
+    content: "root",
+  });
+  assert.equal(rootMail.statusCode, 201, rootMail.body);
+
+  async function adminTitles(token: string): Promise<string[]> {
+    const response = await harness.app.inject({
+      method: "GET",
+      url: "/api/admin/mails",
+      headers: auth(token),
+    });
+    assert.equal(response.statusCode, 200, response.body);
+    return (response.json() as { mails: MailBody[] })
+      .mails.map((mail) => mail.title)
+      .sort();
+  }
+
+  assert.deepEqual(await adminTitles(boss.token), ["boss mail"]);
+  assert.deepEqual(await adminTitles(second.token), ["second mail"]);
+  assert.deepEqual(await adminTitles(root.token), [
+    "boss mail",
+    "root mail",
+    "second mail",
+  ]);
+
+  const foreignUpdate = await harness.app.inject({
+    method: "PATCH",
+    url: `/api/admin/mails/${bossMailBody.id}`,
+    headers: auth(second.token),
+    payload: { title: "hijacked" },
+  });
+  assert.equal(foreignUpdate.statusCode, 403);
+  assert.equal((foreignUpdate.json() as { error: string }).error, "forbidden");
+
+  const foreignDelete = await harness.app.inject({
+    method: "DELETE",
+    url: `/api/admin/mails/${bossMailBody.id}`,
+    headers: auth(second.token),
+  });
+  assert.equal(foreignDelete.statusCode, 403);
+
+  const rootUpdate = await harness.app.inject({
+    method: "PATCH",
+    url: `/api/admin/mails/${bossMailBody.id}`,
+    headers: auth(root.token),
+    payload: { title: "managed by root" },
+  });
+  assert.equal(rootUpdate.statusCode, 200, rootUpdate.body);
+
+  const rootDelete = await harness.app.inject({
+    method: "DELETE",
+    url: `/api/admin/mails/${secondMailId}`,
+    headers: auth(root.token),
+  });
+  assert.equal(rootDelete.statusCode, 200, rootDelete.body);
+
+  const timestamp = new Date(Date.now() + 86_400_000).toISOString();
+  harness.db
+    .prepare(
+      `INSERT INTO mails
+         (id, title, content, sender, pinned, audience, created_by, created_at, updated_at, expires_at)
+       VALUES (?, ?, ?, ?, 0, 'all', NULL, ?, ?, ?)`,
+    )
+    .run("legacy-mail", "legacy mail", "legacy", "system", timestamp, timestamp, timestamp);
+
+  assert.deepEqual(await adminTitles(boss.token), ["managed by root"]);
+  const rootTitles = await adminTitles(root.token);
+  assert.ok(rootTitles.includes("legacy mail"));
+
+  const legacyByAdmin = await harness.app.inject({
+    method: "PATCH",
+    url: "/api/admin/mails/legacy-mail",
+    headers: auth(boss.token),
+    payload: { title: "nope" },
+  });
+  assert.equal(legacyByAdmin.statusCode, 403);
+
+  const legacyByRoot = await harness.app.inject({
+    method: "PATCH",
+    url: "/api/admin/mails/legacy-mail",
+    headers: auth(root.token),
+    payload: { title: "legacy managed" },
+  });
+  assert.equal(legacyByRoot.statusCode, 200, legacyByRoot.body);
+
+  const promoted = await harness.app.inject({
+    method: "PATCH",
+    url: `/api/superadmin/users/${user.user.id}/role`,
+    headers: auth(root.token),
+    payload: { role: "reviewer" },
+  });
+  assert.equal(promoted.statusCode, 200, promoted.body);
+  const reviewerMails = await harness.app.inject({
+    method: "GET",
+    url: "/api/admin/mails",
+    headers: auth(user.token),
+  });
+  assert.equal(reviewerMails.statusCode, 403);
 });
 
 test("targeted mail is only visible to the configured recipients", async (t) => {

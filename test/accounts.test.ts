@@ -7,28 +7,21 @@ import path from "node:path";
 import test from "node:test";
 import { AccountService } from "../src/accounts.js";
 import { buildApp } from "../src/app.js";
+import { CloudService } from "../src/cloud.js";
 import type { Config } from "../src/config.js";
 import { openDatabase } from "../src/database.js";
 import { HashCache } from "../src/hash.js";
 import { MailService } from "../src/mails.js";
-import type { OpenListApi, OpenListFileObject } from "../src/openlist.js";
+import { ServiceStateStore } from "../src/service-state.js";
 import { Sha256Service } from "../src/sha256.js";
+import { FakeOpenList } from "./fake-openlist.js";
 
 const API_KEY = "test-key-0123456789abcdef0123456789abcdef";
 const PASSWORD = "password123";
 
-class FakeOpenList implements OpenListApi {
-  async listFiles(): Promise<OpenListFileObject[]> {
-    return [];
-  }
-
-  async getSiteUrl(): Promise<string> {
-    return "https://pan.example.com";
-  }
-}
-
 interface HarnessOptions {
   adminEmails?: string[];
+  superAdminEmails?: string[];
   now?: () => Date;
 }
 
@@ -39,6 +32,9 @@ async function createHarness(options: HarnessOptions = {}) {
   await mkdir(localRoot, { recursive: true });
 
   const adminEmails = new Set((options.adminEmails ?? []).map((email) => email.toLowerCase()));
+  const superAdminEmails = new Set(
+    (options.superAdminEmails ?? []).map((email) => email.toLowerCase()),
+  );
   const config: Config = {
     port: 3000,
     host: "127.0.0.1",
@@ -52,7 +48,12 @@ async function createHarness(options: HarnessOptions = {}) {
     accounts: {
       dbPath: path.join(directory, "data", "accounts.db"),
       adminEmails,
+      superAdminEmails,
       tokenTtlDays: 30,
+    },
+    cloud: {
+      uploadMaxBytes: 1024 * 1024,
+      taskTimeoutMs: 1000,
     },
     hashCachePath: cachePath,
     sha256Concurrency: 2,
@@ -65,20 +66,32 @@ async function createHarness(options: HarnessOptions = {}) {
   const accounts = new AccountService({
     db,
     adminEmails,
+    superAdminEmails,
     tokenTtlDays: config.accounts.tokenTtlDays,
     now: options.now,
   });
   const mails = new MailService({ db, now: options.now });
+  const openlist = new FakeOpenList();
+  const cloud = new CloudService({
+    openlist,
+    basePath: config.openlist.basePath,
+    uploadMaxBytes: config.cloud.uploadMaxBytes,
+    taskTimeoutMs: config.cloud.taskTimeoutMs,
+  });
+  const serviceState = new ServiceStateStore({ db });
   const app = await buildApp({
     config,
-    openlist: new FakeOpenList(),
+    openlist,
     sha256,
     accounts,
     mails,
+    cloud,
+    serviceState,
   });
 
   return {
     app,
+    serviceState,
     async close() {
       await app.close();
       db.close();
@@ -220,6 +233,275 @@ test("ADMIN_EMAILS grants the admin role on registration", async (t) => {
   assert.equal(regular.user.role, "user");
 });
 
+test("SUPER_ADMIN_EMAILS grants the superadmin role and takes precedence", async (t) => {
+  const harness = await createHarness({
+    adminEmails: ["boss@example.com", "both@example.com"],
+    superAdminEmails: ["root@example.com", "both@example.com"],
+  });
+  t.after(() => harness.close());
+
+  const root = await register(harness.app, "root", "root@example.com");
+  assert.equal(root.user.role, "superadmin");
+
+  const both = await register(harness.app, "both", "both@example.com");
+  assert.equal(both.user.role, "superadmin");
+
+  const admin = await register(harness.app, "boss", "boss@example.com");
+  assert.equal(admin.user.role, "admin");
+});
+
+test("account profile and password can be updated", async (t) => {
+  const harness = await createHarness();
+  t.after(() => harness.close());
+
+  const registered = await register(harness.app, "alice", "alice@example.com");
+  const secondLogin = await harness.app.inject({
+    method: "POST",
+    url: "/api/account/login",
+    payload: { identifier: "alice", password: PASSWORD },
+  });
+  assert.equal(secondLogin.statusCode, 200);
+  const secondToken = (secondLogin.json() as RegisterBody).token;
+
+  const profile = await harness.app.inject({
+    method: "PATCH",
+    url: "/api/account/me",
+    headers: { authorization: `Bearer ${registered.token}` },
+    payload: { username: "alice_new", email: "alice_new@example.com" },
+  });
+  assert.equal(profile.statusCode, 200, profile.body);
+  assert.equal((profile.json() as RegisterBody).user.username, "alice_new");
+  assert.equal((profile.json() as RegisterBody).user.email, "alice_new@example.com");
+
+  await register(harness.app, "bob", "bob@example.com");
+  const duplicate = await harness.app.inject({
+    method: "PATCH",
+    url: "/api/account/me",
+    headers: { authorization: `Bearer ${registered.token}` },
+    payload: { email: "BOB@example.com" },
+  });
+  assert.equal(duplicate.statusCode, 409);
+  assert.equal((duplicate.json() as { error: string }).error, "account_exists");
+
+  const wrongCurrent = await harness.app.inject({
+    method: "PUT",
+    url: "/api/account/password",
+    headers: { authorization: `Bearer ${registered.token}` },
+    payload: { currentPassword: "wrong-password", newPassword: "newpassword123" },
+  });
+  assert.equal(wrongCurrent.statusCode, 400);
+  assert.equal(
+    (wrongCurrent.json() as { error: string }).error,
+    "invalid_current_password",
+  );
+
+  const changed = await harness.app.inject({
+    method: "PUT",
+    url: "/api/account/password",
+    headers: { authorization: `Bearer ${registered.token}` },
+    payload: { currentPassword: PASSWORD, newPassword: "newpassword123" },
+  });
+  assert.equal(changed.statusCode, 200, changed.body);
+
+  const revoked = await harness.app.inject({
+    method: "GET",
+    url: "/api/account/me",
+    headers: { authorization: `Bearer ${secondToken}` },
+  });
+  assert.equal(revoked.statusCode, 401);
+
+  const kept = await harness.app.inject({
+    method: "GET",
+    url: "/api/account/me",
+    headers: { authorization: `Bearer ${registered.token}` },
+  });
+  assert.equal(kept.statusCode, 200);
+
+  const oldPassword = await harness.app.inject({
+    method: "POST",
+    url: "/api/account/login",
+    payload: { identifier: "alice_new", password: PASSWORD },
+  });
+  assert.equal(oldPassword.statusCode, 401);
+
+  const newPassword = await harness.app.inject({
+    method: "POST",
+    url: "/api/account/login",
+    payload: { identifier: "alice_new", password: "newpassword123" },
+  });
+  assert.equal(newPassword.statusCode, 200);
+});
+
+test("superadmin lists users and assigns roles", async (t) => {
+  const harness = await createHarness({ superAdminEmails: ["root@example.com"] });
+  t.after(() => harness.close());
+
+  const root = await register(harness.app, "root", "root@example.com");
+  assert.equal(root.user.role, "superadmin");
+  const alice = await register(harness.app, "alice", "alice@example.com");
+
+  const list = await harness.app.inject({
+    method: "GET",
+    url: "/api/superadmin/users?q=ali&role=user",
+    headers: { authorization: `Bearer ${root.token}` },
+  });
+  assert.equal(list.statusCode, 200, list.body);
+  const listBody = list.json() as {
+    users: Array<{ id: string; role: string }>;
+    total: number;
+  };
+  assert.equal(listBody.total, 1);
+  assert.equal(listBody.users[0]?.id, alice.user.id);
+
+  const promoted = await harness.app.inject({
+    method: "PATCH",
+    url: `/api/superadmin/users/${alice.user.id}/role`,
+    headers: { authorization: `Bearer ${root.token}` },
+    payload: { role: "reviewer" },
+  });
+  assert.equal(promoted.statusCode, 200, promoted.body);
+  assert.equal((promoted.json() as RegisterBody).user.role, "reviewer");
+
+  const me = await harness.app.inject({
+    method: "GET",
+    url: "/api/account/me",
+    headers: { authorization: `Bearer ${alice.token}` },
+  });
+  assert.equal((me.json() as RegisterBody).user.role, "reviewer");
+
+  const invalid = await harness.app.inject({
+    method: "PATCH",
+    url: `/api/superadmin/users/${alice.user.id}/role`,
+    headers: { authorization: `Bearer ${root.token}` },
+    payload: { role: "superadmin" },
+  });
+  assert.equal(invalid.statusCode, 400);
+  assert.equal((invalid.json() as { error: string }).error, "invalid_role");
+
+  const protectedRoot = await harness.app.inject({
+    method: "PATCH",
+    url: `/api/superadmin/users/${root.user.id}/role`,
+    headers: { authorization: `Bearer ${root.token}` },
+    payload: { role: "admin" },
+  });
+  assert.equal(protectedRoot.statusCode, 403);
+
+  const missing = await harness.app.inject({
+    method: "PATCH",
+    url: "/api/superadmin/users/does-not-exist/role",
+    headers: { authorization: `Bearer ${root.token}` },
+    payload: { role: "admin" },
+  });
+  assert.equal(missing.statusCode, 404);
+
+  const notSuper = await harness.app.inject({
+    method: "GET",
+    url: "/api/superadmin/users",
+    headers: { authorization: `Bearer ${alice.token}` },
+  });
+  assert.equal(notSuper.statusCode, 403);
+});
+
+test("maintenance mode blocks clients and ordinary users but not admins", async (t) => {
+  const harness = await createHarness({
+    adminEmails: ["boss@example.com"],
+    superAdminEmails: ["root@example.com"],
+  });
+  t.after(() => harness.close());
+
+  const root = await register(harness.app, "root", "root@example.com");
+  const boss = await register(harness.app, "boss", "boss@example.com");
+  const alice = await register(harness.app, "alice", "alice@example.com");
+
+  const initial = await harness.app.inject({
+    method: "GET",
+    url: "/api/superadmin/service-state",
+    headers: { authorization: `Bearer ${root.token}` },
+  });
+  assert.equal(initial.statusCode, 200);
+  assert.deepEqual(initial.json(), { mode: "running", updatedAt: null });
+
+  const forbidden = await harness.app.inject({
+    method: "PUT",
+    url: "/api/superadmin/service-state",
+    headers: { authorization: `Bearer ${boss.token}` },
+    payload: { mode: "maintenance" },
+  });
+  assert.equal(forbidden.statusCode, 403);
+
+  const enabled = await harness.app.inject({
+    method: "PUT",
+    url: "/api/superadmin/service-state",
+    headers: { authorization: `Bearer ${root.token}` },
+    payload: { mode: "maintenance" },
+  });
+  assert.equal(enabled.statusCode, 200, enabled.body);
+  assert.equal((enabled.json() as { mode: string }).mode, "maintenance");
+
+  const stillRegisters = await register(harness.app, "carol", "carol@example.com");
+  assert.equal(stillRegisters.user.role, "user");
+  const stillLogsIn = await harness.app.inject({
+    method: "POST",
+    url: "/api/account/login",
+    payload: { identifier: "alice", password: PASSWORD },
+  });
+  assert.equal(stillLogsIn.statusCode, 200);
+
+  const userMails = await harness.app.inject({
+    method: "GET",
+    url: "/api/mails",
+    headers: { authorization: `Bearer ${alice.token}` },
+  });
+  assert.equal(userMails.statusCode, 503);
+  assert.equal(
+    (userMails.json() as { error: string }).error,
+    "service_maintenance",
+  );
+
+  const userMe = await harness.app.inject({
+    method: "GET",
+    url: "/api/account/me",
+    headers: { authorization: `Bearer ${alice.token}` },
+  });
+  assert.equal(userMe.statusCode, 503);
+
+  const adminMe = await harness.app.inject({
+    method: "GET",
+    url: "/api/account/me",
+    headers: { authorization: `Bearer ${boss.token}` },
+  });
+  assert.equal(adminMe.statusCode, 200);
+
+  const adminMails = await harness.app.inject({
+    method: "GET",
+    url: "/api/admin/mails",
+    headers: { authorization: `Bearer ${boss.token}` },
+  });
+  assert.equal(adminMails.statusCode, 200);
+
+  const download = await harness.app.inject({
+    method: "GET",
+    url: "/api/download?module=sympathy",
+    headers: { "x-api-key": API_KEY },
+  });
+  assert.equal(download.statusCode, 503);
+
+  const resumed = await harness.app.inject({
+    method: "PUT",
+    url: "/api/superadmin/service-state",
+    headers: { authorization: `Bearer ${root.token}` },
+    payload: { mode: "running" },
+  });
+  assert.equal(resumed.statusCode, 200);
+
+  const userMailsAgain = await harness.app.inject({
+    method: "GET",
+    url: "/api/mails",
+    headers: { authorization: `Bearer ${alice.token}` },
+  });
+  assert.equal(userMailsAgain.statusCode, 200);
+});
+
 test("config sync uses version optimistic locking and size limits", async (t) => {
   const harness = await createHarness();
   t.after(() => harness.close());
@@ -324,6 +606,7 @@ test("session tokens expire and slide with use", async (t) => {
   const service = new AccountService({
     db,
     adminEmails: new Set<string>(),
+    superAdminEmails: new Set<string>(),
     tokenTtlDays: 1,
     now: () => current,
   });
