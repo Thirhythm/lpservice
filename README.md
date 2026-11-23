@@ -7,11 +7,13 @@
 - 当前仅开放模块 `sympathy`，对应 OpenList 路径 `/SongPackages/Sympathy`。
 - 只扫描模块目录下的顶层文件，不递归子目录。
 - 所有 API 接口使用单个 API Key（登录接口除外），支持 `X-API-Key` 和 `Authorization: Bearer`；管理后台的 `reviewer` 及以上账户会话可免 Key。
-- 账户接口支持邮箱注册、用户名/邮箱 + 密码登录、修改账户信息、JSON 配置同步和权限组。
+- 账户接口支持邮箱注册、邮箱 + 密码登录、修改账户信息、JSON 配置同步和权限组。
+- 管理后台登录页提供“注册”和“忘记密码”，两者都需要邮箱验证码；验证码通过 `.env` 中配置的 SMTP 服务发送，注册仅允许主流邮箱提供商。
 - 权限组为 `superadmin`（超级管理员）、`admin`（管理员）、`reviewer`（审核员）、`user`（普通用户）；`ADMIN_EMAILS` 和 `SUPER_ADMIN_EMAILS` 指定注册时自动获得的角色。
 - 邮件接口：管理员只能发布、修改、删除自己发布的邮件；超级管理员可管理全部邮件；普通账户只能获取自己的邮件列表、标记已读和删除自己的副本。
 - 云资源管理接口：管理员可浏览、搜索、新建、重命名、移动、复制、删除和上传 OpenList 中的文件，操作范围限制在 `OPENLIST_BASE_PATH` 内；审核员只能浏览和操作 `/SongPackages` 下的文件。
-- 超级管理员可通过 `/api/superadmin/*` 任免管理员/审核员，并切换服务“正常运行 / 停服维护”状态。
+- 普通用户可在后台“投递谱面”上传 `.lpz` 到 `/SongPackages/Pending`；“我的谱面”从 `/SongPackages/Pending`、`/SongPackages/Sympathy`、`/SongPackages/Album` 中解析每个 `.lpz` 内 `chart.lp` 的 `General.Creator`，展示与当前账户用户名匹配的谱面，支持下载和删除。
+- 超级管理员可通过 `/api/superadmin/*` 任免任意账户（包括授予或撤销超级管理员角色），并切换服务“正常运行 / 停服维护”状态。
 - 内置 `/dashboard` 管理后台（LuoPulse Adornment Console），使用自包含的 Material Design 3 风格前端，按角色提供仪表板、用户管理、云资源、邮件和维护模式。
 - 每封邮件最多在云端保留 30 天，过期后自动从数据库彻底删除。
 - 账户与邮件数据使用 Node.js 内置 SQLite 持久化，要求 Node.js >= 22.13。
@@ -99,7 +101,7 @@ curl http://127.0.0.1:3000/healthz
 | `OPENLIST_TOKEN` | 否 | 无 | OpenList 全局 API Token；设置后跳过账号密码登录 |
 | `OPENLIST_BASE_PATH` | 否 | `/` | local 存储在 OpenList 中的挂载路径 |
 | `OPENLIST_LOCAL_ROOT` | 否 | `/home/user000/openlist` | 该挂载对应的磁盘根目录 |
-| `OPENLIST_PUBLIC_URL` | 否 | 无 | 生成下载链接时使用的 OpenList 公网地址；优先级最高 |
+| `OPENLIST_PUBLIC_URL` | 否 | 无 | 下载链接的基础地址；留空时使用访问请求的域名与协议（需把 `/d/` 反代到 OpenList） |
 | `OPENLIST_TIMEOUT_MS` | 否 | `15000` | 单次调用 OpenList 的超时时间（不含文件上传） |
 | `CLOUD_UPLOAD_MAX_BYTES` | 否 | `2147483648` | 云资源管理单文件上传上限（字节），默认 2 GiB |
 | `CLOUD_TASK_TIMEOUT_MS` | 否 | `600000` | 等待 OpenList 复制/移动异步任务完成的最长时间 |
@@ -109,6 +111,12 @@ curl http://127.0.0.1:3000/healthz
 | `ADMIN_EMAILS` | 否 | 空 | 逗号分隔的邮箱列表；这些邮箱注册时自动成为 `admin` |
 | `SUPER_ADMIN_EMAILS` | 否 | 空 | 逗号分隔的邮箱列表；这些邮箱注册时自动成为 `superadmin`，优先级高于 `ADMIN_EMAILS` |
 | `ACCOUNT_TOKEN_TTL_DAYS` | 否 | `30` | 登录 token 有效期（天），每次使用自动顺延 |
+| `SMTP_HOST` | 否 | 空 | 发送注册/找回密码验证码的 SMTP 服务器；留空则关闭邮件验证功能 |
+| `SMTP_PORT` | 否 | `465` | SMTP 端口 |
+| `SMTP_SECURE` | 否 | 端口为 465 时 `true` | 是否使用 TLS 直连；`false` 时由服务端 STARTTLS 升级 |
+| `SMTP_USER` | 否 | 空 | SMTP 登录用户名；设置后必须同时提供密码 |
+| `SMTP_PASSWORD` | 条件必填 | 空 | SMTP 密码或授权码；设置 `SMTP_USER` 时必填 |
+| `SMTP_FROM` | 条件必填 | 空 | 发件人，例如 `LuoPulse <no-reply@example.com>`；设置 `SMTP_HOST` 时必填 |
 
 ### 获取 OpenList 全局 API Token
 
@@ -157,26 +165,29 @@ OPENLIST_LOCAL_ROOT=/home/user000/openlist
 
 下载链接按以下优先级确定基础地址：
 
-1. `OPENLIST_PUBLIC_URL`
-2. OpenList `/api/public/settings` 返回的 `site_url`
-3. `OPENLIST_BASE_URL`
+1. `OPENLIST_PUBLIC_URL`（显式配置时）
+2. 当前请求的域名与协议（默认），例如 `https://你的域名/d/...`
 
-如果 OpenList 部署在域名后，建议显式设置 `OPENLIST_PUBLIC_URL`，否则可能返回 `http://127.0.0.1:5244/...` 这种客户端无法访问的链接。
+因此默认不会再把 `http://127.0.0.1:5244/...` 这类内网地址返回给客户端。链接中的 `/d/` 必须由 Nginx 反代到 OpenList（`deploy/nginx-lpserver.conf` 已包含该配置）；反向代理需传递 `Host` 和 `X-Forwarded-Proto`。如果 OpenList 有独立的公网域名，也可以设置 `OPENLIST_PUBLIC_URL` 让链接固定指向该域名。
+
+`/d/` 下载链接本身不经过本服务鉴权，任何人（包括未登录的客户端用户）拿到链接即可下载；获取链接的接口仍按[鉴权](#鉴权)规则校验 API Key。
 
 ## 鉴权
 
-除 `POST /api/account/login` 外，所有 `/api/*` 请求默认要求 API Key。账户 token 用于识别用户和角色；管理后台使用 `reviewer`、`admin` 或 `superadmin` 账户登录后，后续请求可以只带账户 token，服务端识别到管理角色后免除 API Key。普通用户、匿名请求以及下载/SHA256 接口必须携带 API Key。
+除下列账户鉴权接口外，所有 `/api/*` 请求默认要求 API Key：`POST /api/account/login`、`POST /api/account/register`、`POST /api/account/register/code`、`POST /api/account/password-reset`、`POST /api/account/password-reset/code`。账户 token 用于识别用户和角色；管理后台使用 `reviewer`、`admin` 或 `superadmin` 账户登录后，后续请求可以只带账户 token，服务端识别到管理角色后免除 API Key。`user` 账户登录后可以只带 token 访问自身账户接口（`/api/account/me`、`/api/account/password`、`/api/account/config`、`/api/account/logout`、`/api/account/email-change/code`）；匿名请求、其他接口以及下载/SHA256 接口仍必须携带 API Key。
 
 | 接口 | API Key | 账户 token / 角色 |
 | --- | --- | --- |
-| `/api/account/login` | 不需要 | 不需要；验证用户名/邮箱和密码后返回 token |
-| `/api/account/register` | 需要 | 不需要；注册成功后返回 token |
-| `/api/account/me`、`/api/account/password`、`/api/account/config`、`/api/account/logout` | 需要；`reviewer` 及以上可免 | 需要 |
+| `/api/account/login` | 不需要 | 不需要；验证邮箱和密码后返回 token |
+| `/api/account/register`、`/api/account/register/code` | 不需要 | 不需要；需先获取并校验邮箱验证码 |
+| `/api/account/password-reset`、`/api/account/password-reset/code` | 不需要 | 不需要；通过邮箱验证码重置密码 |
+| `/api/account/me`、`/api/account/password`、`/api/account/config`、`/api/account/logout` | 需要；已登录账户访问自身账户接口可免（含 `user`） | 需要 |
+| `/api/account/email-change/code` | 需要；已登录账户可免 | 需要；验证码发送到已登录账户的新邮箱 |
 | `/api/mails`、`/api/mails/*` | 需要；`reviewer` 及以上可免 | 需要 |
 | `/api/admin/mails`、`/api/admin/mails/*` | 需要；`reviewer` 及以上可免 | 需要，且角色为 `admin` 或 `superadmin` |
 | `/api/admin/cloud/*` | 需要；`reviewer` 及以上可免 | 需要；浏览、搜索、重命名、移动、删除：`reviewer` 及以上；新建目录、复制、上传：`admin` 及以上 |
 | `/api/admin/users` | 需要；`reviewer` 及以上可免 | 需要，且角色为 `admin` 或 `superadmin` |
-| `/api/admin/users/{id}/status`、`DELETE /api/admin/users/{id}` | 需要；`reviewer` 及以上可免 | 需要；`admin` 只能操作 `user` 账户，`superadmin` 可操作所有非超级管理员账户 |
+| `/api/admin/users/{id}/ban`、`/api/admin/users/{id}/unban`、`/api/admin/users/{id}/profile`、`DELETE /api/admin/users/{id}` | 需要；`reviewer` 及以上可免 | 需要；`admin` 只能操作 `user` 账户，`superadmin` 可操作所有非超级管理员账户 |
 | `/api/dashboard/overview` | 需要；`reviewer` 及以上可免 | 需要，且角色为 `reviewer` 及以上 |
 | `/api/superadmin/*` | 需要；`reviewer` 及以上可免 | 需要，且角色必须为 `superadmin` |
 | `/api/download`、`/api/sha256` | 需要；账户 token 不免除 | 不需要 |
@@ -185,7 +196,7 @@ OPENLIST_LOCAL_ROOT=/home/user000/openlist
 
 API Key 是服务级门槛，不能替代账户 token；账户 token 也不能用于下载/SHA256。角色不足时返回 `403 forbidden`。
 
-停服维护开启后，`/api/download`、`/api/sha256` 返回 `503 service_maintenance`；已登录的 `user` 访问账户和邮件接口也会返回 503，`reviewer`、`admin`、`superadmin` 不受影响。`/api/account/login` 始终可用；`/api/account/register` 需要 API Key，但不做停服拦截。
+停服维护开启后，`/api/download`、`/api/sha256` 返回 `503 service_maintenance`；已登录的 `user` 访问账户和邮件接口也会返回 503，`reviewer`、`admin`、`superadmin` 不受影响。`/api/account/login` 与注册、找回密码接口始终可用，不做停服拦截。
 
 ### API Key
 
@@ -206,7 +217,7 @@ X-API-Key: <API_KEY>
 Authorization: Bearer <token>
 ```
 
-管理后台使用 `reviewer`、`admin` 或 `superadmin` 账户登录后，可以只带账户 token，不需要 API Key。普通用户、匿名请求以及 `/api/download`、`/api/sha256` 必须携带 API Key。
+管理后台使用 `reviewer`、`admin` 或 `superadmin` 账户登录后，可以只带账户 token，不需要 API Key。`user` 账户登录后可只带 token 访问自身账户接口；匿名请求、其他接口以及 `/api/download`、`/api/sha256` 必须携带 API Key。
 
 鉴权失败返回：
 
@@ -232,7 +243,7 @@ Authorization: Bearer <token>
 - 默认有效期 30 天，每次使用自动顺延；无操作超过期限后失效。
 - 登出会立即撤销当前 token。
 - token 缺失、错误或过期时返回 `401 unauthorized`。
-- 普通用户调用账户、邮件等接口时，还需同时携带 API Key；`reviewer`、`admin`、`superadmin` 会话可只带 token。
+- `user` 会话可只带 token 调用自身账户接口和 `/api/charts/*` 谱面接口；调用邮件、云资源等其他接口时仍需同时携带 API Key。`reviewer`、`admin`、`superadmin` 会话可只带 token。
 
 服务日志默认会对 `authorization` 和 `x-api-key` 请求头做脱敏。
 
@@ -240,22 +251,25 @@ Authorization: Bearer <token>
 
 LuoPulse Adornment Console 地址：`https://<你的域名>/dashboard`
 
-- 使用已有账户的用户名或邮箱 + 密码登录，仅 `superadmin`、`admin`、`reviewer` 可进入；`user` 账户会被拒绝并提示无权限。
+- 使用已有账户的邮箱 + 密码登录，`superadmin`、`admin`、`reviewer`、`user` 均可进入；`user` 账户看到“我的谱面”“投递谱面”和账户设置，可在“投递谱面”上传 `.lpz`，并在“我的谱面”查看、下载和删除自己的谱面；`reviewer` 也可通过“投递谱面”上传自己的 `.lpz`。
+- 登录页提供“忘记密码”和“注册”入口，两者都通过邮箱验证码完成；注册仅接受主流邮箱域名。
 - 登录 token 保存在当前浏览器的 `localStorage` 中，退出登录后立即从浏览器和服务端撤销。
 - 页面使用自包含的 Material Design 3 风格实现，位于 `public/dashboard/`，由 Fastify 直接提供静态文件，无需前端构建步骤或外部 CDN。
 - 静态页面本身无需鉴权，但所有数据接口仍然校验账户 token 和角色；`reviewer` 及以上账户会话免 API Key，普通用户仍需携带 Key。页面响应带有 CSP、`X-Frame-Options`、`X-Content-Type-Options` 等安全头。
-- 路由使用 hash：`#/overview`、`#/users`、`#/cloud`、`#/mails`、`#/maintenance`，默认进入仪表板。
+- 路由使用 hash：`#/overview`、`#/users`、`#/cloud`、`#/mails`、`#/maintenance`、`#/charts`、`#/submit`，按角色显示可用入口；`reviewer` 及以上默认进入仪表板，`user` 默认进入“我的谱面”。
 
 ### 功能与角色
 
-| 功能 | `superadmin` | `admin` | `reviewer` |
-| --- | --- | --- | --- |
-| 仪表板（总用户数、服务状态） | 可查看 | 可查看 | 可查看 |
-| 服务器资源占用（CPU/内存/磁盘/负载/运行时长） | 可查看 | 不可查看 | 不可查看 |
-| 用户管理 | 查看全部账户，任免角色，启用/禁用/删除非超级管理员账户 | 查看全部账户，启用/禁用/删除 `user` 账户 | 无入口 |
-| 云资源管理 | 全部目录与操作 | 全部目录与操作 | 仅 `/SongPackages`，仅文件重命名/移动/删除 |
-| 邮件管理 | 管理全部邮件 | 管理自己发布的邮件 | 无入口 |
-| 维护模式 | 可切换 | 无入口 | 无入口 |
+| 功能 | `superadmin` | `admin` | `reviewer` | `user` |
+| --- | --- | --- | --- | --- |
+| 仪表板（总用户数、服务状态） | 可查看 | 可查看 | 可查看 | 无入口 |
+| 服务器资源占用（CPU/内存/磁盘/负载/运行时长） | 可查看 | 不可查看 | 不可查看 | 不可查看 |
+| 用户管理 | 查看全部账户，任免角色（含超级管理员），封禁/解封、修改资料、删除非超级管理员账户 | 查看全部账户，封禁/解封、修改资料、删除 `user` 账户 | 无入口 | 无入口 |
+| 云资源管理 | 全部目录与操作 | 全部目录与操作 | 仅 `/SongPackages`，仅文件重命名/移动/删除 | 无入口 |
+| 邮件管理 | 管理全部邮件 | 管理自己发布的邮件 | 无入口 | 无入口 |
+| 维护模式 | 可切换 | 无入口 | 无入口 | 无入口 |
+| 我的谱面、投递谱面 | 无入口 | 无入口 | 可使用“投递谱面”上传自己的 `.lpz`（无“我的谱面”入口） | 上传自己的 `.lpz`，查看、下载和删除 `chart.lp` 中 `Creator` 与本人用户名一致的谱面 |
+| 账户设置 | 可用 | 可用 | 可用 | 可用 |
 
 仪表板中的服务器指标由后端采样：
 
@@ -266,16 +280,16 @@ LuoPulse Adornment Console 地址：`https://<你的域名>/dashboard`
 
 用户管理的限制：
 
-- 任何人都不能修改自己的账户状态，也不能禁用或删除 `superadmin` 账户。
-- `admin` 只能对 `user` 账户执行启用、禁用、删除；不能变更任何角色。
-- 禁用账户会立即删除该账户的全部会话，使其退出登录并无法再次登录，直到重新启用。
+- 任何人都不能封禁、修改资料或删除自己的账户，也不能封禁、修改资料或删除 `superadmin` 账户；超级管理员可以变更其他超级管理员的角色，但不能变更自己的角色。
+- `admin` 只能对 `user` 账户执行封禁、修改资料、删除；不能变更任何角色。
+- 封禁支持 1 天、7 天、30 天、永久或自定义天数（1-36500 天）。封禁会立即删除该账户的全部会话，临时封禁到期后自动解除，永久封禁需手动解除。
 - 删除账户会级联删除会话、配置、邮件收件关系与邮件已读状态；该账户发布过的邮件会保留，但发布者字段置空。
 
 ## API 说明
 
 端点: https://lpserver.thirhythm.top
 
-以下示例为简洁起见默认省略 `X-API-Key`；除 `/api/account/login` 外，所有请求都需要携带。普通用户调用账户、邮件接口时，请同时提供 `X-API-Key` 和 `Authorization`。
+以下示例为简洁起见默认省略 `X-API-Key`；除登录、注册、找回密码等公开鉴权接口外，其余请求都需要携带。`user` 调用自身账户接口时可只带 `Authorization`，调用邮件等其他接口时请同时提供 `X-API-Key`。
 
 ### 获取模块文件下载链接
 
@@ -359,22 +373,43 @@ curl -H "X-API-Key: $API_KEY" \
 
 ### 账户注册
 
+注册前必须通过邮箱获取验证码。验证码为 6 位数字，10 分钟内有效；同一邮箱 60 秒内不能重复获取，连续输错 5 次后失效。验证码通过 `SMTP_*` 配置的第三方邮箱服务发送；未配置 SMTP 时相关接口返回 `503 mail_not_configured`。
+
+#### 获取注册验证码
+
+```http
+POST /api/account/register/code
+Content-Type: application/json
+
+{
+  "email": "alice@qq.com"
+}
+```
+
+- 仅允许主流邮箱提供商的地址：QQ、Foxmail、163、126、yeah.net、139、189、21CN、新浪、搜狐、阿里云、Gmail、Outlook、Hotmail、Live、Yahoo、iCloud、Proton、GMX、Zoho、AOL 等。
+- 邮箱已注册时返回 `409 account_exists`。
+- 成功返回 `200`：`{"ok":true,"retryAfterSeconds":60,"expiresInSeconds":600}`。
+
+#### 提交注册
+
 ```http
 POST /api/account/register
 Content-Type: application/json
 
 {
   "username": "alice",
-  "email": "alice@example.com",
-  "password": "password123"
+  "email": "alice@qq.com",
+  "password": "password123",
+  "code": "123456"
 }
 ```
 
 规则：
 
-- `username`：3-32 位字母、数字或下划线，唯一（不区分大小写）。
-- `email`：唯一（不区分大小写），仅校验格式，不发送验证邮件。
+- `username`：2-32 位中文、字母、数字或下划线，唯一（NFKC 归一化后不区分大小写）。
+- `email`：唯一（不区分大小写），必须是白名单域名，并与获取验证码时的邮箱一致。
 - `password`：8-256 位。
+- `code`：6 位数字验证码。
 - 邮箱出现在 `SUPER_ADMIN_EMAILS` 中时角色为 `superadmin`；否则出现在 `ADMIN_EMAILS` 中时为 `admin`；否则为 `user`。
 - 两个列表中的邮箱不区分大小写；同一邮箱同时出现在两个列表时按超级管理员处理。
 - 注册后直接可用，无需审核。
@@ -391,6 +426,7 @@ Content-Type: application/json
     "email": "alice@example.com",
     "role": "user",
     "status": "active",
+    "bannedUntil": null,
     "createdAt": "2026-11-22T12:00:00.000Z",
     "updatedAt": "2026-11-22T12:00:00.000Z"
   }
@@ -404,12 +440,36 @@ POST /api/account/login
 Content-Type: application/json
 
 {
-  "identifier": "alice",
+  "email": "alice@example.com",
   "password": "password123"
 }
 ```
 
-`identifier` 可以是用户名或邮箱。账号不存在和密码错误统一返回 `401 invalid_credentials`。成功响应与注册相同。
+`email` 为注册时使用的邮箱（不区分大小写）。账号不存在和密码错误统一返回 `401 invalid_credentials`。成功响应与注册相同。
+
+### 找回密码
+
+```http
+POST /api/account/password-reset/code
+Content-Type: application/json
+
+{
+  "email": "alice@qq.com"
+}
+
+POST /api/account/password-reset
+Content-Type: application/json
+
+{
+  "email": "alice@qq.com",
+  "code": "123456",
+  "newPassword": "newpassword123"
+}
+```
+
+- 验证码规则与注册一致：6 位数字、10 分钟有效、60 秒重发间隔、最多 5 次尝试。
+- 邮箱未注册时仍返回 `200`，但不会发送邮件，避免暴露账户是否存在。
+- 重置成功后返回 `{"ok":true}`，该账户所有旧会话立即失效；需要用新密码重新登录。
 
 ### 当前账户
 
@@ -426,6 +486,7 @@ Authorization: Bearer <token>
     "email": "alice@example.com",
     "role": "user",
     "status": "active",
+    "bannedUntil": null,
     "createdAt": "2026-11-22T12:00:00.000Z",
     "updatedAt": "2026-11-22T12:00:00.000Z"
   }
@@ -434,6 +495,22 @@ Authorization: Bearer <token>
 
 ### 修改账户信息
 
+修改邮箱前，必须先向新邮箱获取验证码：
+
+```http
+POST /api/account/email-change/code
+Authorization: Bearer <token>
+Content-Type: application/json
+
+{
+  "email": "alice_new@qq.com"
+}
+```
+
+- 新邮箱仅支持主流邮箱提供商，否则返回 `400 email_not_allowed`。
+- 邮箱已被其他账户使用时返回 `409 account_exists`。
+- 验证码规则与注册一致：6 位数字、10 分钟有效、60 秒重发间隔、最多 5 次尝试。
+
 ```http
 PATCH /api/account/me
 Authorization: Bearer <token>
@@ -441,12 +518,14 @@ Content-Type: application/json
 
 {
   "username": "alice_new",
-  "email": "alice_new@example.com"
+  "email": "alice_new@qq.com",
+  "code": "123456"
 }
 ```
 
 - `username` 和 `email` 至少提供一个；规则与注册相同，且都不能与其他账户重复。
-- 修改成功后返回 `{ "user": { ... } }`，当前 token 继续有效。
+- 修改邮箱时必须同时提供新邮箱收到的 `code`；仅修改用户名不需要验证码。
+- 修改成功后返回 `{ "user": { ... } }`，当前 token 继续有效，其他设备上的会话也保持登录。
 - 修改用户名或邮箱不会改变角色。
 
 ### 修改密码
@@ -843,6 +922,82 @@ curl -X PUT \
   "https://api.example.com/api/admin/cloud/upload?path=/incoming/a.zip"
 ```
 
+### 我的谱面（已登录账户）
+
+谱面接口均使用账户 token 鉴权（无需 API Key），所有操作都以 `request.account.username` 为准，不能操作他人谱面。项目会递归扫描 `/SongPackages/Pending`、`/SongPackages/Sympathy`、`/SongPackages/Album` 下的 `.lpz` 文件，并通过 `OPENLIST_LOCAL_ROOT` + `OPENLIST_BASE_PATH` 直接读取本地磁盘上的 `.lpz`（ZIP），解析其中 `chart.lp`（JSON）的 `General.Creator` 和 `General.Title`。`Creator` 与账户用户名比较时忽略首尾空格和大小写。
+
+`/SongPackages/Pending` 中的谱面审核状态为 `待审核`，其余两个目录中的为 `已上架`；接口中分别返回 `pending` 和 `published`。
+
+#### 列出我的谱面
+
+```http
+GET /api/charts/mine
+Authorization: Bearer <account token>
+```
+
+```json
+{
+  "charts": [
+    {
+      "name": "song.lpz",
+      "path": "/SongPackages/Pending/song.lpz",
+      "title": "心印",
+      "creator": "alice",
+      "size": 123456,
+      "modified": "2026-11-23T00:00:00Z",
+      "status": "pending",
+      "url": "https://openlist.example.com/d/SongPackages/Pending/song.lpz?sign=..."
+    }
+  ],
+  "skipped": 0
+}
+```
+
+- 只返回 `chart.lp` 可解析且 `Creator` 与当前用户名一致的谱面。
+- `skipped` 表示无法读取或解析的 `.lpz` 数量（例如文件缺失、不是 ZIP 或缺少 `chart.lp`）。
+- `modified` 为 OpenList 返回的文件修改时间，`url` 为 OpenList 下载直链。
+- 列表按修改时间倒序排列。
+
+#### 上传谱面
+
+```http
+PUT /api/charts/upload?name=song.lpz
+Authorization: Bearer <account token>
+Content-Type: application/octet-stream
+Content-Length: <字节数>
+
+<原始 .lpz 文件内容>
+```
+
+- 只接受 `.lpz` 扩展名和原始二进制流，必须提供 `Content-Length`。
+- 文件大小上限与云资源上传一致，由 `CLOUD_UPLOAD_MAX_BYTES` 控制。
+- 上传前会解包校验 `chart.lp`，并要求 `General.Creator` 与当前账户用户名一致；否则返回 `403 creator_mismatch`。
+- 文件保存到 `/SongPackages/Pending`；同名文件自动重命名为 `song (1).lpz`、`song (2).lpz` 等。
+
+```json
+{
+  "ok": true,
+  "name": "song (1).lpz",
+  "path": "/SongPackages/Pending/song (1).lpz",
+  "title": "心印",
+  "renamed": true
+}
+```
+
+#### 删除谱面
+
+```http
+POST /api/charts/remove
+Authorization: Bearer <account token>
+Content-Type: application/json
+
+{ "path": "/SongPackages/Sympathy/song.lpz" }
+```
+
+- `path` 为相对于 `OPENLIST_BASE_PATH` 的谱面路径，必须位于上述三个谱面目录内。
+- 删除前会再次读取 `chart.lp` 校验 `Creator`，只能删除自己的谱面；审核状态不影响删除，删除已上架谱面等同于下架。
+- 删除是永久操作，不会进入回收站。
+
 ### 超级管理员
 
 超级管理员接口均要求 `superadmin` 角色。
@@ -869,9 +1024,9 @@ Content-Type: application/json
 {"role": "admin"}
 ```
 
-- `role` 只能是 `user`、`reviewer` 或 `admin`。
-- 可以任命管理员、审核员，也可以把管理员降回普通用户。
-- 不能修改任何 `superadmin` 账户的角色，否则返回 `403 forbidden`。
+- `role` 可以是 `user`、`reviewer`、`admin` 或 `superadmin`。
+- 可以将任意其他账户提升为超级管理员，也可以撤销其他账户的超级管理员角色。
+- 不能修改自己的角色，否则返回 `403 forbidden`。
 - 角色变更立即生效，无需重新登录。
 - 用户不存在时返回 `404 user_not_found`。
 
@@ -899,7 +1054,7 @@ Content-Type: application/json
 - `/api/download`、`/api/sha256` 返回 `503 service_maintenance`。
 - `user` 角色访问 `/api/account/*`、`/api/mails*` 返回 503。
 - `reviewer`、`admin`、`superadmin` 和后台管理接口不受影响。
-- 登录接口保持可用；注册接口需要 API Key，但不做停服拦截。
+- 登录、注册和找回密码接口保持可用，不做停服拦截。
 
 ### 管理后台数据接口
 
@@ -947,22 +1102,48 @@ Authorization: Bearer <admin or superadmin token>
 ```
 
 - 参数和返回结构与 `GET /api/superadmin/users` 一致。
-- `admin` 可以查看全部账户，但只能修改 `user` 账户的状态或删除它们；角色变更仍使用 `/api/superadmin/users/{id}/role`，仅超级管理员可调用。
+- `admin` 可以查看全部账户，但只能封禁、修改资料或删除 `user` 账户；角色变更仍使用 `/api/superadmin/users/{id}/role`，仅超级管理员可调用。
 
-#### 启用或禁用账户
+#### 封禁账户
 
 ```http
-PATCH /api/admin/users/{id}/status
+PATCH /api/admin/users/{id}/ban
 Authorization: Bearer <admin or superadmin token>
 Content-Type: application/json
 
-{"status": "disabled"}
+{"durationDays": 7}
 ```
 
-- `status` 只能是 `active` 或 `disabled`。
+- `durationDays` 为 1-36500 的整数表示封禁天数，传 `null` 表示永久封禁。
 - `admin` 只能操作 `user` 账户；`superadmin` 可操作所有非 `superadmin` 账户。
-- 不能修改自己的账户状态，也不能禁用任何 `superadmin` 账户，否则返回 `403 forbidden`。
-- 禁用会立即删除目标账户的全部会话。
+- 不能封禁自己或任何 `superadmin` 账户，否则返回 `403 forbidden`。
+- 封禁会立即删除目标账户的全部会话；临时封禁到期后自动解除，永久封禁需手动解封。
+
+#### 解除封禁
+
+```http
+PATCH /api/admin/users/{id}/unban
+Authorization: Bearer <admin or superadmin token>
+```
+
+- 权限规则与封禁一致。
+- 解除后账户状态恢复为 `active`，`bannedUntil` 清空。
+
+#### 修改账户资料
+
+```http
+PATCH /api/admin/users/{id}/profile
+Authorization: Bearer <admin or superadmin token>
+Content-Type: application/json
+
+{"username": "alice2", "email": "alice2@example.com", "password": "newpassword123"}
+```
+
+- `username`、`email`、`password` 至少提供一个，按需修改。
+- 修改邮箱时同样只允许主流邮箱提供商，否则返回 `400 email_not_allowed`；管理员修改他人邮箱不需要验证码。
+- 用户名重复（NFKC 归一化后不区分大小写）或邮箱重复时返回 `409 account_exists`；密码长度需为 8-256 个字符。
+- 修改密码会立即清除目标账户的全部会话。
+- 权限规则与封禁一致：不能修改自己或 `superadmin` 账户。
 
 #### 删除账户
 
@@ -971,17 +1152,17 @@ DELETE /api/admin/users/{id}
 Authorization: Bearer <admin or superadmin token>
 ```
 
-- 权限规则与启用/禁用一致：`admin` 只能删除 `user` 账户；不能删除自己或 `superadmin`。
+- 权限规则与封禁一致：`admin` 只能删除 `user` 账户；不能删除自己或 `superadmin`。
 - 删除会级联移除该账户的会话、配置、邮件收件关系和已读状态；其发布的邮件保留，`created_by` 置空。
 
 ### 权限组
 
 | 角色 | 说明 |
 | --- | --- |
-| `superadmin` | 超级管理员，注册邮箱在 `SUPER_ADMIN_EMAILS` 中时自动获得；拥有管理员全部权限，可任免管理员/审核员、管理所有非超级管理员账户、切换服务运行状态，并在仪表板查看服务器资源指标 |
-| `admin` | 管理员，注册邮箱在 `ADMIN_EMAILS` 中时自动获得；可管理自己发布的邮件、全部云资源，并可查看全部用户、启用/禁用/删除 `user` 账户 |
-| `reviewer` | 审核员，由超级管理员任命；可登录管理后台，浏览 `/SongPackages`，并对其中文件执行重命名、移动、删除 |
-| `user` | 普通用户，默认角色；可使用账户与客户端邮件接口，不能登录管理后台 |
+| `superadmin` | 超级管理员，注册邮箱在 `SUPER_ADMIN_EMAILS` 中时自动获得；拥有管理员全部权限，可任免角色（含授予/撤销超级管理员）、管理所有非超级管理员账户、切换服务运行状态，并在仪表板查看服务器资源指标 |
+| `admin` | 管理员，注册邮箱在 `ADMIN_EMAILS` 中时自动获得；可管理自己发布的邮件、全部云资源，并可查看全部用户、封禁/解封、修改资料、删除 `user` 账户 |
+| `reviewer` | 审核员，由超级管理员任命；可登录管理后台，浏览 `/SongPackages`，并对其中文件执行重命名、移动、删除；也可通过“投递谱面”上传自己的 `.lpz` |
+| `user` | 普通用户，默认角色；可登录管理后台，使用“我的谱面”“投递谱面”管理自己的 `.lpz` 谱面，也可使用账户与客户端邮件接口 |
 
 角色等级为 `user` < `reviewer` < `admin` < `superadmin`，管理接口按等级校验。
 
@@ -1012,22 +1193,35 @@ GET /healthz
 | --- | --- | --- |
 | 400 | `invalid_module` | `module` 缺失或不在白名单 |
 | 400 | `invalid_input` / `invalid_username` / `invalid_email` / `invalid_password` | 注册、登录、邮件或云资源参数不合法 |
+| 400 | `email_not_allowed` | 注册或修改邮箱时不在主流邮箱提供商白名单内 |
+| 400 | `invalid_code` | 验证码格式错误或校验失败，响应包含剩余尝试次数 |
+| 400 | `code_not_found` | 验证码不存在（未获取或已被使用） |
+| 400 | `code_expired` | 验证码已超过 10 分钟有效期 |
+| 429 | `code_throttled` | 同一邮箱在 60 秒内重复获取验证码，响应包含 `retryAfterSeconds` |
+| 429 | `too_many_attempts` | 验证码连续输错 5 次，需要重新获取 |
+| 502 | `mail_send_failed` | SMTP 投递失败 |
+| 503 | `mail_not_configured` | 未配置 `SMTP_HOST` 等邮件服务参数 |
 | 400 | `invalid_version` / `invalid_config` | 配置版本缺失或 `config` 缺失 |
 | 400 | `invalid_current_password` | 修改密码时当前密码错误 |
-| 400 | `invalid_role` | 角色不是 `user` / `reviewer` / `admin`（或查询参数中的角色非法） |
-| 400 | `invalid_status` | 账户状态不是 `active` 或 `disabled` |
+| 400 | `invalid_role` | 角色不是 `user` / `reviewer` / `admin` / `superadmin`（或查询参数中的角色非法） |
+| 400 | `invalid_duration` | 封禁时长不是 `null` 或 1-36500 的整数 |
 | 400 | `invalid_service_mode` | 服务状态不是 `running` 或 `maintenance` |
 | 400 | `unknown_recipient` | 邮件收件人用户名或邮箱不存在，响应包含 `recipient` |
 | 400 | `invalid_json` | 请求体不是合法 JSON |
 | 400 | `invalid_path` | 云资源路径非法或超出 `OPENLIST_BASE_PATH` |
+| 400 | `invalid_name` | 谱面文件名不是合法的单段 `.lpz` 文件名 |
+| 400 | `invalid_chart_package` | 上传的 `.lpz` 不是合法 ZIP、缺少 `chart.lp` 或 `chart.lp` 不是合法 JSON |
+| 400 | `length_mismatch` | 谱面实际上传字节数与 `Content-Length` 不一致 |
 | 401 | `unauthorized` | API Key 缺失/错误（登录接口除外），或账户 token 缺失、错误、已过期 |
-| 401 | `invalid_credentials` | 用户名/邮箱或密码错误 |
-| 403 | `account_disabled` | 账户已被禁用 |
-| 403 | `forbidden` | 角色不足、修改超级管理员/自己的账户、管理员操作非 `user` 账户、管理他人邮件，或审核员访问 `/SongPackages` 外的路径/目录 |
+| 401 | `invalid_credentials` | 邮箱或密码错误 |
+| 403 | `account_banned` | 账户已被封禁，响应中的 `bannedUntil` 为 `null` 表示永久封禁 |
+| 403 | `forbidden` | 角色不足、修改超级管理员/自己的账户、管理员操作非 `user` 账户、管理他人邮件，审核员访问 `/SongPackages` 外的路径/目录，或删除他人谱面 |
+| 403 | `creator_mismatch` | 上传谱面时 `chart.lp` 的 `General.Creator` 与当前账户用户名不一致 |
 | 403 | `openlist_error` | OpenList 拒绝操作，例如配置账号没有该路径的写权限 |
 | 404 | `not_found` | 模块目录、云资源文件或目录在 OpenList 中不存在 |
 | 404 | `mail_not_found` | 邮件不存在、已过期或当前账户不可见 |
 | 404 | `user_not_found` | 用户管理接口指定的用户不存在 |
+| 404 | `chart_not_found` | 要删除的谱面文件不存在 |
 | 409 | `account_exists` | 用户名或邮箱已被注册 |
 | 409 | `version_conflict` | 配置版本不匹配，响应包含当前 `version` |
 | 503 | `service_maintenance` | 服务处于停服维护状态 |
@@ -1066,9 +1260,10 @@ SHA256_CONCURRENCY=2
 
 ## 下载链接说明
 
-- 下载链接格式为 `{OpenList 基础地址}/d/{URL 编码后的路径}`。
+- 下载链接格式为 `{基础地址}/d/{URL 编码后的路径}`；基础地址默认取访问请求的域名与协议，也可用 `OPENLIST_PUBLIC_URL` 覆盖。
+- `/d/` 需要由 Nginx 反代到 OpenList；反向代理需传递 `Host` 与 `X-Forwarded-Proto`。
 - OpenList 返回 `sign` 时会追加 `?sign=...`。
-- 本服务只保护“获取链接”这个动作；链接一旦被客户端拿到，持有链接的人即可直接访问 OpenList。若需要更严格的访问控制，请在 OpenList 侧启用签名、认证或访问限制。
+- 本服务只保护“获取链接”这个动作；链接一旦被客户端拿到，任何人（包括未登录用户）都可以直接下载。若需要更严格的访问控制，请在 OpenList 侧启用签名、认证或访问限制。
 - 文件名中的空格、`#`、中文等会被正确 URL 编码。
 
 ## 部署
@@ -1138,6 +1333,7 @@ systemctl reload nginx
 - `server_name`
 - HTTPS 证书路径，并启用 `listen 443 ssl http2`
 - 如果使用非默认端口或地址，调整 `proxy_pass`
+- `/d/` location 的 OpenList 地址（默认 `http://127.0.0.1:5244`）；下载链接由请求域名生成，缺少该反代会导致下载 404
 - 云资源上传的 `client_max_body_size`（示例为 `2048m`），需要与 `.env` 中的 `CLOUD_UPLOAD_MAX_BYTES` 保持一致；该 location 已关闭 `proxy_request_buffering`，上传会直接流式转发到服务端
 
 Nginx 示例只允许 `GET`、`POST`、`PUT`、`PATCH`、`DELETE` 访问 `/api/`，并为 SHA256 首次计算保留了较长的超时时间。`/dashboard` 只允许 `GET`，用于访问管理后台静态页面和资源。
@@ -1151,6 +1347,8 @@ curl -H "X-API-Key: <API_KEY>" \
 curl -H "X-API-Key: <API_KEY>" \
   "https://api.example.com/api/sha256?module=sympathy"
 ```
+
+`/api/download` 响应中的 `url` 应以 `https://api.example.com/d/` 开头；如果仍是 `127.0.0.1`，检查反向代理是否传递了 `Host` 与 `X-Forwarded-Proto`。
 
 然后在浏览器中打开 `https://api.example.com/dashboard`，使用管理员账户登录并确认对应角色的导航与功能可见。
 
@@ -1216,7 +1414,8 @@ which node
 1. 1Panel → 网站 → 创建网站 → 反向代理。
 2. 域名填写你的域名；如果暂时用 IP 访问，填写服务器 IP，或先创建一个域名站点。
 3. 代理地址填写 `http://127.0.0.1:3000`。
-4. 保存后，1Panel 会自动生成配置并重载 OpenResty。
+4. 再新增一条 `/d/` 的反向代理，指向 OpenList（例如 `http://127.0.0.1:5244`），否则下载链接会 404。
+5. 保存后，1Panel 会自动生成配置并重载 OpenResty。
 
 说明：
 
@@ -1309,7 +1508,7 @@ npm run dev         # 开发模式，自动重载
 - OpenList 登录、Token 过期重登、分页
 - `/d/` 链接编码与 sign
 - 全局 API Key 鉴权（登录豁免、管理角色免 Key）
-- 账户注册、用户名/邮箱登录、登出和 token 失效
+- 账户注册、邮箱登录、登出和 token 失效
 - `ADMIN_EMAILS` / `SUPER_ADMIN_EMAILS` 角色与超级管理员任免
 - 账户资料、密码修改与其他会话失效
 - 停服维护状态与接口拦截
@@ -1348,9 +1547,13 @@ curl -v -H "X-API-Key: $API_KEY" ...
 - `OPENLIST_BASE_PATH=/` 时，目录应为 `/SongPackages/Sympathy`。
 - 如果 local 存储挂载在 `/local`，应设置 `OPENLIST_BASE_PATH=/local`，目录为 `/local/SongPackages/Sympathy`。
 
-### 下载链接是 127.0.0.1
+### 下载链接是 127.0.0.1 或内网地址
 
-说明 OpenList 的 `site_url` 为空或本服务回退到了 `OPENLIST_BASE_URL`。设置：
+服务默认用访问请求的域名生成下载链接。如果仍看到内网地址，按顺序检查：
+
+1. 反向代理是否传递了 `Host` 和 `X-Forwarded-Proto`，且 `trustProxy` 生效（本服务默认开启）。
+2. Nginx 是否配置了 `/d/` 反代到 OpenList（见 `deploy/nginx-lpserver.conf`）；未配置会让下载链接 404。
+3. 如需让链接固定指向 OpenList 自己的公网域名，设置：
 
 ```dotenv
 OPENLIST_PUBLIC_URL=https://你的OpenList公网地址
@@ -1411,7 +1614,8 @@ grep '^API_KEY=' .env | awk -F= '{print "API_KEY length:", length($2)}'
 - 生产环境务必使用 HTTPS。
 - 账户密码使用 scrypt 加盐哈希，账户 token 只保存 SHA-256；token 等同于密码，不要写入日志。
 - `ADMIN_EMAILS` / `SUPER_ADMIN_EMAILS` 只在注册时决定角色，后续修改环境变量不会自动提升已有账户；已有账户的角色由超级管理员在后台任免。
-- 注册接口需要 API Key；如需进一步限制可在 Nginx 侧增加访问控制或自定义注册审核。
+- 注册接口公开，但要求白名单邮箱验证码；如需进一步限制可在 Nginx 侧增加访问控制。
+- 验证码发送依赖 `SMTP_*` 配置，建议使用独立邮箱账号并妥善保管授权码。
 - 定期轮换 API Key。
 - 服务默认只监听 `127.0.0.1`，不要直接暴露 Node 端口，统一走 Nginx。
 - 如需进一步限制来源，可在 Nginx 中配置 `allow` / `deny`。

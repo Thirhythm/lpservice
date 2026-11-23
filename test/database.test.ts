@@ -122,6 +122,11 @@ test("a v2 database is migrated to the superadmin schema", async (t) => {
   }>;
   assert.ok(mailColumns.some((column) => column.name === "created_by"));
 
+  const userColumns = db.prepare("PRAGMA table_info(users)").all() as unknown as Array<{
+    name: string;
+  }>;
+  assert.ok(userColumns.some((column) => column.name === "banned_until"));
+
   const legacyMail = db
     .prepare("SELECT created_by FROM mails WHERE id = ?")
     .get("mail-1") as unknown as { created_by: string | null };
@@ -141,4 +146,103 @@ test("a v2 database is migrated to the superadmin schema", async (t) => {
   db.prepare(
     "INSERT INTO settings (key, value, updated_at) VALUES ('service_mode', 'running', ?)",
   ).run(timestamp);
+});
+
+test("a v3 database gains the banned_until column", async (t) => {
+  const directory = await mkdtemp(path.join(tmpdir(), "lpserver-migrate-v3-"));
+  const dbPath = path.join(directory, "accounts.db");
+  const timestamp = "2026-01-01T00:00:00.000Z";
+
+  const legacy = new DatabaseSync(dbPath);
+  legacy.exec(
+    LEGACY_SCHEMA.replace(
+      "CHECK (role IN ('admin', 'reviewer', 'user'))",
+      "CHECK (role IN ('superadmin', 'admin', 'reviewer', 'user'))",
+    ),
+  );
+  legacy.exec("PRAGMA user_version = 3");
+  legacy
+    .prepare(
+      `INSERT INTO users
+         (id, username, username_lower, email, email_lower, password_hash, role, status, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, 'superadmin', 'active', ?, ?)`,
+    )
+    .run("root-1", "root", "root", "root@example.com", "root@example.com", "hash", timestamp, timestamp);
+  legacy.close();
+
+  const db = openDatabase(dbPath);
+  t.after(async () => {
+    db.close();
+    await rm(directory, { recursive: true, force: true });
+  });
+
+  const version = db.prepare("PRAGMA user_version").get() as unknown as {
+    user_version: number;
+  };
+  assert.equal(version.user_version, SCHEMA_VERSION);
+
+  const columns = db.prepare("PRAGMA table_info(users)").all() as unknown as Array<{
+    name: string;
+  }>;
+  assert.ok(columns.some((column) => column.name === "banned_until"));
+
+  const user = db
+    .prepare("SELECT role, banned_until FROM users WHERE id = ?")
+    .get("root-1") as unknown as { role: string; banned_until: string | null };
+  assert.equal(user.role, "superadmin");
+  assert.equal(user.banned_until, null);
+});
+
+test("a v5 verification table accepts email-change codes", async (t) => {
+  const directory = await mkdtemp(path.join(tmpdir(), "lpserver-db-"));
+  const dbPath = path.join(directory, "accounts.db");
+
+  const legacy = new DatabaseSync(dbPath);
+  legacy.exec(`
+    CREATE TABLE verification_codes (
+      email_lower TEXT NOT NULL,
+      purpose TEXT NOT NULL CHECK (purpose IN ('register', 'reset')),
+      code_hash TEXT NOT NULL,
+      attempts INTEGER NOT NULL DEFAULT 0,
+      sent_at TEXT NOT NULL,
+      expires_at TEXT NOT NULL,
+      PRIMARY KEY (email_lower, purpose)
+    );
+    CREATE INDEX idx_verification_expires ON verification_codes(expires_at);
+  `);
+  legacy
+    .prepare("INSERT INTO verification_codes VALUES (?, ?, ?, ?, ?, ?)")
+    .run("alice@qq.com", "register", "hash", 0, "2026-01-01T00:00:00.000Z", "2026-01-01T00:10:00.000Z");
+  legacy.exec("PRAGMA user_version = 5");
+  legacy.close();
+
+  const db = openDatabase(dbPath);
+  t.after(async () => {
+    db.close();
+    await rm(directory, { recursive: true, force: true });
+  });
+
+  const version = db.prepare("PRAGMA user_version").get() as unknown as {
+    user_version: number;
+  };
+  assert.equal(version.user_version, SCHEMA_VERSION);
+
+  const existing = db
+    .prepare("SELECT purpose FROM verification_codes WHERE email_lower = ?")
+    .get("alice@qq.com") as unknown as { purpose: string };
+  assert.equal(existing.purpose, "register");
+
+  db.prepare("INSERT INTO verification_codes VALUES (?, ?, ?, ?, ?, ?)").run(
+    "bob@qq.com",
+    "email-change",
+    "hash",
+    0,
+    "2026-01-01T00:00:00.000Z",
+    "2026-01-01T00:10:00.000Z",
+  );
+
+  const index = db
+    .prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND name = ?")
+    .get("idx_verification_expires");
+  assert.ok(index);
 });

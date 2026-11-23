@@ -9,6 +9,7 @@ import {
   type CloudAccess,
   type CloudService,
 } from "./cloud.js";
+import { resolveDownloadBase } from "./request-url.js";
 import type { ServiceStateStore } from "./service-state.js";
 
 interface ListQuery {
@@ -41,6 +42,7 @@ export function registerCloudRoutes(
   cloud: CloudService,
   serviceState: ServiceStateStore,
   uploadMaxBytes: number,
+  publicUrl?: string,
 ): void {
   const guard = createAccountGuard(accounts, serviceState);
   const adminGuard = [guard, requireRole("admin")];
@@ -55,6 +57,7 @@ export function registerCloudRoutes(
         page: queryInteger(query.page, 1, "page"),
         perPage: queryInteger(query.perPage, 100, "perPage"),
         refresh: queryBoolean(query.refresh, false, "refresh"),
+        siteUrl: resolveDownloadBase(request, publicUrl),
       },
       cloudAccess(request),
     );
@@ -63,7 +66,13 @@ export function registerCloudRoutes(
   app.get("/api/admin/cloud/info", { preHandler: reviewerGuard }, async (request, reply) => {
     noStore(reply);
     const query = request.query as InfoQuery;
-    return cloud.info({ path: queryString(query.path) }, cloudAccess(request));
+    return cloud.info(
+      {
+        path: queryString(query.path),
+        siteUrl: resolveDownloadBase(request, publicUrl),
+      },
+      cloudAccess(request),
+    );
   });
 
   app.get("/api/admin/cloud/dirs", { preHandler: reviewerGuard }, async (request, reply) => {

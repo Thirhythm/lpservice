@@ -29,13 +29,15 @@
               <h2>登录</h2>
             </div>
             <form id="login-form" novalidate>
-              <label class="text-field" for="login-identifier">
-                <span class="text-field-label">用户名或邮箱</span>
+              <label class="text-field" for="login-email">
+                <span class="text-field-label">邮箱</span>
                 <input
-                  id="login-identifier"
-                  name="identifier"
+                  id="login-email"
+                  name="email"
+                  type="email"
                   autocomplete="username"
                   spellcheck="false"
+                  maxlength="254"
                   required
                 />
               </label>
@@ -54,6 +56,11 @@
                 <span class="button-label">登录</span>
                 <span class="button-spinner" hidden></span>
               </button>
+              <div class="login-links">
+                <button id="forgot-button" class="login-link" type="button">忘记密码</button>
+                <span class="login-link-divider" aria-hidden="true"></span>
+                <button id="register-button" class="login-link" type="button">注册</button>
+              </div>
             </form>
           </div>
         </div>
@@ -73,13 +80,20 @@
           </div>
           <nav id="nav-list" class="nav-list"></nav>
           <div class="drawer-footer">
-            <div class="account-block">
-              <div class="avatar" id="drawer-avatar">?</div>
-              <div class="account-copy">
+            <button
+              id="account-button"
+              class="account-block"
+              type="button"
+              aria-label="账户设置"
+              title="账户设置"
+            >
+              <span class="avatar" id="drawer-avatar">?</span>
+              <span class="account-copy">
                 <strong id="drawer-username"></strong>
                 <span id="drawer-email"></span>
-              </div>
-            </div>
+              </span>
+              <span class="account-chevron" data-icon="chevron_right"></span>
+            </button>
             <button id="logout-button" class="md-button text full-width" type="button">
               <span class="button-icon" data-icon="logout"></span>
               <span class="button-label">退出登录</span>

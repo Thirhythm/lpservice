@@ -8,6 +8,9 @@ import {
   type AccountRole,
 } from "./roles.js";
 import {
+  ALLOWED_EMAIL_DOMAINS,
+  canonicalizeUsername,
+  isAllowedEmailDomain,
   isValidEmail,
   isValidPassword,
   isValidUsername,
@@ -20,12 +23,9 @@ export type { AccountRole } from "./roles.js";
 export const CONFIG_MAX_BYTES = 1024 * 1024;
 
 const TOKEN_BYTES = 32;
+const MAX_BAN_DAYS = 36_500;
 
 export type AccountStatus = "active" | "disabled";
-
-export function isAccountStatus(value: unknown): value is AccountStatus {
-  return value === "active" || value === "disabled";
-}
 
 export interface AccountUser {
   id: string;
@@ -33,6 +33,7 @@ export interface AccountUser {
   email: string;
   role: AccountRole;
   status: AccountStatus;
+  bannedUntil: string | null;
   createdAt: string;
   updatedAt: string;
 }
@@ -54,6 +55,7 @@ export interface AccountServiceOptions {
   adminEmails: ReadonlySet<string>;
   superAdminEmails: ReadonlySet<string>;
   tokenTtlDays: number;
+  allowedEmailDomains?: ReadonlySet<string>;
   now?: () => Date;
 }
 
@@ -89,6 +91,7 @@ interface UserRow {
   email: string;
   role: string;
   status: string;
+  banned_until: string | null;
   created_at: string;
   updated_at: string;
 }
@@ -112,6 +115,7 @@ export class AccountService {
   private readonly adminEmails: ReadonlySet<string>;
   private readonly superAdminEmails: ReadonlySet<string>;
   private readonly tokenTtlMs: number;
+  private readonly allowedEmailDomains: ReadonlySet<string>;
   private readonly now: () => Date;
 
   constructor(options: AccountServiceOptions) {
@@ -119,17 +123,18 @@ export class AccountService {
     this.adminEmails = options.adminEmails;
     this.superAdminEmails = options.superAdminEmails;
     this.tokenTtlMs = options.tokenTtlDays * 86_400_000;
+    this.allowedEmailDomains = options.allowedEmailDomains ?? ALLOWED_EMAIL_DOMAINS;
     this.now = options.now ?? (() => new Date());
   }
 
   async register(body: unknown): Promise<SessionResult> {
     const input = requireObject(body);
-    const username = requireString(input.username, "username").trim();
+    const username = canonicalizeUsername(requireString(input.username, "username"));
     if (!isValidUsername(username)) {
       throw new AccountError(
         400,
         "invalid_username",
-        "username must be 3-32 characters of letters, digits or underscore",
+        "username must be 2-32 characters of Chinese, letters, digits or underscore",
       );
     }
     const email = requireString(input.email, "email").trim();
@@ -183,34 +188,42 @@ export class AccountService {
 
   async login(body: unknown): Promise<SessionResult> {
     const input = requireObject(body);
-    const identifier = requireString(input.identifier, "identifier").trim();
+    const email = requireString(input.email, "email").trim();
     const password = requireString(input.password, "password");
     if (password.length > 256) {
-      throw new AccountError(401, "invalid_credentials", "invalid username/email or password");
+      throw new AccountError(401, "invalid_credentials", "invalid email or password");
     }
 
-    const lower = normalizeUsername(identifier);
+    this.expireBans();
+    const emailLower = normalizeEmail(email);
     const row = this.db
       .prepare(
-        `SELECT id, username, email, password_hash, role, status, created_at, updated_at
+        `SELECT id, username, email, password_hash, role, status, banned_until, created_at, updated_at
            FROM users
-          WHERE username_lower = ? OR email_lower = ?
+          WHERE email_lower = ?
           LIMIT 1`,
       )
-      .get(lower, lower) as unknown as LoginUserRow | undefined;
+      .get(emailLower) as unknown as LoginUserRow | undefined;
 
     if (!row) {
       // Keep the response time comparable to a real password check.
       await hashPassword(password);
-      throw new AccountError(401, "invalid_credentials", "invalid username/email or password");
+      throw new AccountError(401, "invalid_credentials", "invalid email or password");
     }
 
     const valid = await verifyPassword(password, row.password_hash);
     if (!valid) {
-      throw new AccountError(401, "invalid_credentials", "invalid username/email or password");
+      throw new AccountError(401, "invalid_credentials", "invalid email or password");
     }
     if (row.status !== "active") {
-      throw new AccountError(403, "account_disabled", "account is disabled");
+      throw new AccountError(
+        403,
+        "account_banned",
+        row.banned_until
+          ? `account is banned until ${row.banned_until}`
+          : "account is permanently banned",
+        { bannedUntil: row.banned_until },
+      );
     }
 
     return this.issueSession(toAccountUser(row));
@@ -226,7 +239,7 @@ export class AccountService {
     const tokenHash = hashToken(token);
     const row = this.db
       .prepare(
-        `SELECT u.id, u.username, u.email, u.role, u.status, u.created_at, u.updated_at, s.expires_at
+        `SELECT u.id, u.username, u.email, u.role, u.status, u.banned_until, u.created_at, u.updated_at, s.expires_at
            FROM sessions s
            JOIN users u ON u.id = s.user_id
           WHERE s.token_hash = ?`,
@@ -318,12 +331,12 @@ export class AccountService {
     const assignments: string[] = [];
     const values: string[] = [];
     if (hasUsername) {
-      const username = requireString(input.username, "username").trim();
+      const username = canonicalizeUsername(requireString(input.username, "username"));
       if (!isValidUsername(username)) {
         throw new AccountError(
           400,
           "invalid_username",
-          "username must be 3-32 characters of letters, digits or underscore",
+          "username must be 2-32 characters of Chinese, letters, digits or underscore",
         );
       }
       const usernameLower = normalizeUsername(username);
@@ -338,6 +351,13 @@ export class AccountService {
       const email = requireString(input.email, "email").trim();
       if (!isValidEmail(email)) {
         throw new AccountError(400, "invalid_email", "email is not a valid address");
+      }
+      if (!isAllowedEmailDomain(email, this.allowedEmailDomains)) {
+        throw new AccountError(
+          400,
+          "email_not_allowed",
+          "仅支持主流邮箱提供商的地址",
+        );
       }
       const emailLower = normalizeEmail(email);
       const existing = this.findUserId("email_lower", emailLower);
@@ -362,6 +382,31 @@ export class AccountService {
     }
 
     return this.getUserById(userId);
+  }
+
+  emailExists(email: string): boolean {
+    return this.findUserId("email_lower", normalizeEmail(email)) !== undefined;
+  }
+
+  async resetPassword(email: string, newPassword: unknown): Promise<void> {
+    if (typeof newPassword !== "string" || !isValidPassword(newPassword)) {
+      throw new AccountError(
+        400,
+        "invalid_password",
+        "new password must be 8-256 characters",
+      );
+    }
+
+    const row = this.db
+      .prepare("SELECT id FROM users WHERE email_lower = ? LIMIT 1")
+      .get(normalizeEmail(email)) as unknown as { id: string } | undefined;
+    if (!row) return;
+
+    const passwordHash = await hashPassword(newPassword);
+    this.db
+      .prepare("UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ?")
+      .run(passwordHash, this.now().toISOString(), row.id);
+    this.db.prepare("DELETE FROM sessions WHERE user_id = ?").run(row.id);
   }
 
   async changePassword(userId: string, currentToken: string, body: unknown): Promise<void> {
@@ -407,6 +452,7 @@ export class AccountService {
   }
 
   listUsers(params: ListUsersParams): ListUsersResult {
+    this.expireBans();
     const page = requirePageNumber(params.page, "page", Number.MAX_SAFE_INTEGER);
     const perPage = requirePageNumber(params.perPage, "perPage", 200);
     const search = params.search?.trim();
@@ -441,7 +487,7 @@ export class AccountService {
       .get(...values) as unknown as { count: number };
     const rows = this.db
       .prepare(
-        `SELECT id, username, email, role, status, created_at, updated_at
+        `SELECT id, username, email, role, status, banned_until, created_at, updated_at
            FROM users ${where}
           ORDER BY username_lower
           LIMIT ? OFFSET ?`,
@@ -463,61 +509,149 @@ export class AccountService {
     return row.count;
   }
 
-  setStatus(actor: AccountUser, targetId: string, body: unknown): AccountUser {
+  banUser(actor: AccountUser, targetId: string, body: unknown): AccountUser {
     const input = requireObject(body);
-    if (!isAccountStatus(input.status)) {
-      throw new AccountError(400, "invalid_status", 'status must be "active" or "disabled"');
+    const durationDays = input.durationDays;
+    if (
+      durationDays !== null &&
+      (typeof durationDays !== "number" ||
+        !Number.isSafeInteger(durationDays) ||
+        durationDays < 1 ||
+        durationDays > MAX_BAN_DAYS)
+    ) {
+      throw new AccountError(
+        400,
+        "invalid_duration",
+        `durationDays must be null or an integer between 1 and ${MAX_BAN_DAYS}`,
+      );
     }
 
-    const target = this.db
-      .prepare("SELECT id, role FROM users WHERE id = ?")
-      .get(targetId) as unknown as { id: string; role: string } | undefined;
-    if (!target) throw new AccountError(404, "user_not_found", "user not found");
-    this.ensureCanManageAccount(actor, target);
+    const target = this.findManageableTarget(actor, targetId);
+    const bannedUntil =
+      durationDays === null
+        ? null
+        : new Date(this.now().getTime() + durationDays * 86_400_000).toISOString();
 
     this.db
-      .prepare("UPDATE users SET status = ?, updated_at = ? WHERE id = ?")
-      .run(input.status, this.now().toISOString(), targetId);
-    if (input.status === "disabled") {
-      this.db.prepare("DELETE FROM sessions WHERE user_id = ?").run(targetId);
+      .prepare("UPDATE users SET status = 'disabled', banned_until = ?, updated_at = ? WHERE id = ?")
+      .run(bannedUntil, this.now().toISOString(), target.id);
+    this.db.prepare("DELETE FROM sessions WHERE user_id = ?").run(target.id);
+    return this.getUserById(target.id);
+  }
+
+  unbanUser(actor: AccountUser, targetId: string): AccountUser {
+    const target = this.findManageableTarget(actor, targetId);
+    this.db
+      .prepare("UPDATE users SET status = 'active', banned_until = NULL, updated_at = ? WHERE id = ?")
+      .run(this.now().toISOString(), target.id);
+    return this.getUserById(target.id);
+  }
+
+  async updateUser(actor: AccountUser, targetId: string, body: unknown): Promise<AccountUser> {
+    const input = requireObject(body);
+    const hasUsername = Object.hasOwn(input, "username");
+    const hasEmail = Object.hasOwn(input, "email");
+    const hasPassword = Object.hasOwn(input, "password");
+    if (!hasUsername && !hasEmail && !hasPassword) {
+      throw new AccountError(400, "invalid_input", "username, email or password is required");
     }
-    return this.getUserById(targetId);
+
+    const target = this.findManageableTarget(actor, targetId);
+    const assignments: string[] = [];
+    const values: string[] = [];
+    let passwordChanged = false;
+
+    if (hasUsername) {
+      const username = canonicalizeUsername(requireString(input.username, "username"));
+      if (!isValidUsername(username)) {
+        throw new AccountError(
+          400,
+          "invalid_username",
+          "username must be 2-32 characters of Chinese, letters, digits or underscore",
+        );
+      }
+      const usernameLower = normalizeUsername(username);
+      const existing = this.findUserId("username_lower", usernameLower);
+      if (existing && existing !== target.id) {
+        throw new AccountError(409, "account_exists", "username is already taken");
+      }
+      assignments.push("username = ?", "username_lower = ?");
+      values.push(username, usernameLower);
+    }
+    if (hasEmail) {
+      const email = requireString(input.email, "email").trim();
+      if (!isValidEmail(email)) {
+        throw new AccountError(400, "invalid_email", "email is not a valid address");
+      }
+      if (!isAllowedEmailDomain(email, this.allowedEmailDomains)) {
+        throw new AccountError(
+          400,
+          "email_not_allowed",
+          "仅支持主流邮箱提供商的地址",
+        );
+      }
+      const emailLower = normalizeEmail(email);
+      const existing = this.findUserId("email_lower", emailLower);
+      if (existing && existing !== target.id) {
+        throw new AccountError(409, "account_exists", "email is already registered");
+      }
+      assignments.push("email = ?", "email_lower = ?");
+      values.push(email, emailLower);
+    }
+    if (hasPassword) {
+      const password = requireString(input.password, "password");
+      if (!isValidPassword(password)) {
+        throw new AccountError(400, "invalid_password", "password must be 8-256 characters");
+      }
+      assignments.push("password_hash = ?");
+      values.push(await hashPassword(password));
+      passwordChanged = true;
+    }
+
+    assignments.push("updated_at = ?");
+    values.push(this.now().toISOString(), target.id);
+    try {
+      this.db
+        .prepare(`UPDATE users SET ${assignments.join(", ")} WHERE id = ?`)
+        .run(...values);
+    } catch (error) {
+      if (isUniqueViolation(error)) {
+        throw new AccountError(409, "account_exists", "username or email is already registered");
+      }
+      throw error;
+    }
+    if (passwordChanged) {
+      this.db.prepare("DELETE FROM sessions WHERE user_id = ?").run(target.id);
+    }
+    return this.getUserById(target.id);
   }
 
   deleteUser(actor: AccountUser, targetId: string): void {
-    const target = this.db
-      .prepare("SELECT id, role FROM users WHERE id = ?")
-      .get(targetId) as unknown as { id: string; role: string } | undefined;
-    if (!target) throw new AccountError(404, "user_not_found", "user not found");
-    this.ensureCanManageAccount(actor, target);
-    this.db.prepare("DELETE FROM users WHERE id = ?").run(targetId);
+    const target = this.findManageableTarget(actor, targetId);
+    this.db.prepare("DELETE FROM users WHERE id = ?").run(target.id);
   }
 
-  setRole(targetId: string, body: unknown): AccountUser {
+  setRole(targetId: string, body: unknown, actorId?: string): AccountUser {
     const input = requireObject(body);
     if (!isAssignableRole(input.role)) {
       throw new AccountError(
         400,
         "invalid_role",
-        "role must be user, reviewer or admin",
+        "role must be user, reviewer, admin or superadmin",
       );
     }
     const target = this.db
       .prepare("SELECT id, role FROM users WHERE id = ?")
       .get(targetId) as unknown as { id: string; role: string } | undefined;
     if (!target) throw new AccountError(404, "user_not_found", "user not found");
-    if (target.role === "superadmin") {
-      throw new AccountError(
-        403,
-        "forbidden",
-        "superadministrator roles cannot be changed",
-      );
+    if (actorId && target.id === actorId) {
+      throw new AccountError(403, "forbidden", "you cannot change your own role");
     }
 
     this.db
       .prepare("UPDATE users SET role = ?, updated_at = ? WHERE id = ?")
-      .run(input.role, this.now().toISOString(), targetId);
-    return this.getUserById(targetId);
+      .run(input.role, this.now().toISOString(), target.id);
+    return this.getUserById(target.id);
   }
 
   private ensureCanManageAccount(
@@ -538,6 +672,28 @@ export class AccountService {
     }
   }
 
+  private findManageableTarget(
+    actor: AccountUser,
+    targetId: string,
+  ): { id: string; role: string } {
+    const target = this.db
+      .prepare("SELECT id, role FROM users WHERE id = ?")
+      .get(targetId) as unknown as { id: string; role: string } | undefined;
+    if (!target) throw new AccountError(404, "user_not_found", "user not found");
+    this.ensureCanManageAccount(actor, target);
+    return target;
+  }
+
+  private expireBans(): void {
+    const timestamp = this.now().toISOString();
+    this.db
+      .prepare(
+        `UPDATE users SET status = 'active', banned_until = NULL, updated_at = ?
+          WHERE status = 'disabled' AND banned_until IS NOT NULL AND banned_until <= ?`,
+      )
+      .run(timestamp, timestamp);
+  }
+
   private findUserId(column: "username_lower" | "email_lower", value: string): string | undefined {
     const row = this.db
       .prepare(`SELECT id FROM users WHERE ${column} = ?`)
@@ -547,7 +703,9 @@ export class AccountService {
 
   private getUserById(id: string): AccountUser {
     const row = this.db
-      .prepare("SELECT id, username, email, role, status, created_at, updated_at FROM users WHERE id = ?")
+      .prepare(
+        "SELECT id, username, email, role, status, banned_until, created_at, updated_at FROM users WHERE id = ?",
+      )
       .get(id) as unknown as UserRow | undefined;
     if (!row) throw new Error(`user ${id} disappeared after creation`);
     return toAccountUser(row);
@@ -577,6 +735,7 @@ function toAccountUser(row: UserRow): AccountUser {
     email: row.email,
     role: row.role as AccountRole,
     status: row.status as AccountStatus,
+    bannedUntil: row.banned_until ?? null,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   };

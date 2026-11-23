@@ -2,6 +2,7 @@ import { api } from "../api.js";
 import { icon } from "../icons.js";
 import {
   confirmDialog,
+  createUploadProgress,
   emptyState,
   errorBlock,
   escapeHtml,
@@ -566,6 +567,7 @@ export async function renderCloud(root, ctx) {
   }
 
   function openUploadDialog() {
+    const progress = createUploadProgress();
     openDialog({
       title: "上传文件",
       body: `
@@ -578,6 +580,7 @@ export async function renderCloud(root, ctx) {
             <input id="upload-overwrite" type="checkbox" />
             <span>覆盖同名文件</span>
           </label>
+          <div data-upload-progress></div>
           <p class="form-hint">上传到 ${escapeHtml(cwd)}</p>
         </div>
       `,
@@ -594,12 +597,30 @@ export async function renderCloud(root, ctx) {
               toast("请选择一个文件。", "error");
               return false;
             }
+            const host = openDialogElement.querySelector("[data-upload-progress]");
+            if (host && !progress.element.isConnected) host.appendChild(progress.element);
+            progress.show(`正在上传 ${file.name}…`);
+            progress.update({ loaded: 0, total: file.size, percent: 0 });
+
             const targetPath = joinPath(cwd, file.name);
-            await api.upload(
-              `/api/admin/cloud/upload?path=${encodeURIComponent(targetPath)}`,
-              file,
-              Boolean(overwriteInput?.checked),
-            );
+            try {
+              await api.upload(
+                `/api/admin/cloud/upload?path=${encodeURIComponent(targetPath)}`,
+                file,
+                Boolean(overwriteInput?.checked),
+                (state) => {
+                  if (!openDialogElement.open) return;
+                  if (state.percent >= 100) {
+                    progress.finish("上传完成，正在写入云存储…");
+                  } else {
+                    progress.update(state);
+                  }
+                },
+              );
+            } catch (error) {
+              progress.reset();
+              throw error;
+            }
             toast(`已上传 ${file.name}。`, "success");
             await load(false);
           },

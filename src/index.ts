@@ -1,13 +1,16 @@
 import { AccountService } from "./accounts.js";
 import { buildApp } from "./app.js";
+import { ChartService } from "./charts.js";
 import { CloudService } from "./cloud.js";
 import { loadConfig } from "./config.js";
 import { openDatabase } from "./database.js";
+import { SmtpMailSender } from "./email.js";
 import { HashCache } from "./hash.js";
 import { MAIL_CLEANUP_INTERVAL_MS, MailService } from "./mails.js";
 import { OpenListClient } from "./openlist.js";
 import { ServiceStateStore } from "./service-state.js";
 import { Sha256Service } from "./sha256.js";
+import { VerificationService } from "./verification.js";
 
 const config = loadConfig();
 
@@ -39,6 +42,14 @@ const accounts = new AccountService({
   tokenTtlDays: config.accounts.tokenTtlDays,
 });
 
+const mailSender = config.mail ? new SmtpMailSender(config.mail) : undefined;
+
+const verification = new VerificationService({
+  db,
+  mail: mailSender,
+  emailExists: (email) => accounts.emailExists(email),
+});
+
 const serviceState = new ServiceStateStore({ db });
 
 const mails = new MailService({ db });
@@ -50,13 +61,23 @@ const cloud = new CloudService({
   taskTimeoutMs: config.cloud.taskTimeoutMs,
 });
 
+const charts = new ChartService({
+  openlist,
+  localRoot: config.openlist.localRoot,
+  basePath: config.openlist.basePath,
+  uploadMaxBytes: config.cloud.uploadMaxBytes,
+  taskTimeoutMs: config.cloud.taskTimeoutMs,
+});
+
 const app = await buildApp({
   config,
   openlist,
   sha256,
   accounts,
+  verification,
   mails,
   cloud,
+  charts,
   serviceState,
 });
 

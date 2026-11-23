@@ -4,8 +4,30 @@ import type { AccountService } from "./accounts.js";
 import { hasRoleAtLeast } from "./roles.js";
 import type { ServiceStateStore } from "./service-state.js";
 
-const LOGIN_PATH = "/api/account/login";
+const PUBLIC_ACCOUNT_PATHS = new Set([
+  "/api/account/login",
+  "/api/account/register",
+  "/api/account/register/code",
+  "/api/account/password-reset",
+  "/api/account/password-reset/code",
+]);
 const STRICT_API_KEY_PATHS = new Set(["/api/download", "/api/sha256"]);
+// Any signed-in account may manage its own profile without the shared API key;
+// every other endpoint still relies on the key or a manager session.
+const SESSION_ACCOUNT_PATHS = new Set([
+  "/api/account/me",
+  "/api/account/password",
+  "/api/account/logout",
+  "/api/account/config",
+  "/api/account/email-change/code",
+]);
+// Ordinary users manage their own charts from the dashboard without the shared
+// API key; every chart operation is scoped to request.account.username.
+const CHART_SESSION_PATHS = new Set([
+  "/api/charts/mine",
+  "/api/charts/upload",
+  "/api/charts/remove",
+]);
 
 export function createApiKeyGuard(apiKey: string, serviceState: ServiceStateStore) {
   const expected = Buffer.from(apiKey, "utf8");
@@ -41,14 +63,21 @@ export function createGlobalApiKeyGuard(apiKey: string, accounts: AccountService
   ): Promise<void> {
     const pathname = request.url.split("?", 1)[0] ?? "";
     if (!pathname.startsWith("/api/")) return;
-    if (pathname === LOGIN_PATH || STRICT_API_KEY_PATHS.has(pathname)) return;
+    if (PUBLIC_ACCOUNT_PATHS.has(pathname) || STRICT_API_KEY_PATHS.has(pathname)) return;
 
     const candidate = readApiKey(request);
     if (candidate && safeEqual(candidate, expected)) return;
 
     const token = parseBearerToken(request.headers.authorization);
     const user = token ? accounts.authenticate(token) : undefined;
-    if (user && hasRoleAtLeast(user.role, "reviewer")) return;
+    if (
+      user &&
+      (hasRoleAtLeast(user.role, "reviewer") ||
+        SESSION_ACCOUNT_PATHS.has(pathname) ||
+        CHART_SESSION_PATHS.has(pathname))
+    ) {
+      return;
+    }
 
     await sendUnauthorized(reply);
   };

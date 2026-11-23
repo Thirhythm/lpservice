@@ -17,14 +17,28 @@ export function registerAdminUserRoutes(
     return accounts.listUsers(parseListUsersQuery(request.query));
   });
 
+  app.patch("/api/admin/users/:id/ban", { preHandler: adminGuard }, async (request, reply) => {
+    reply.header("Cache-Control", "no-store");
+    const actor = request.account as AccountUser;
+    const userId = (request.params as { id: string }).id;
+    return { user: accounts.banUser(actor, userId, request.body) };
+  });
+
+  app.patch("/api/admin/users/:id/unban", { preHandler: adminGuard }, async (request, reply) => {
+    reply.header("Cache-Control", "no-store");
+    const actor = request.account as AccountUser;
+    const userId = (request.params as { id: string }).id;
+    return { user: accounts.unbanUser(actor, userId) };
+  });
+
   app.patch(
-    "/api/admin/users/:id/status",
+    "/api/admin/users/:id/profile",
     { preHandler: adminGuard },
     async (request, reply) => {
       reply.header("Cache-Control", "no-store");
       const actor = request.account as AccountUser;
       const userId = (request.params as { id: string }).id;
-      return { user: accounts.setStatus(actor, userId, request.body) };
+      return { user: await accounts.updateUser(actor, userId, request.body) };
     },
   );
 

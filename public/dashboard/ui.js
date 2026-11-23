@@ -44,10 +44,6 @@ export function roleClass(role) {
   return ROLE_CLASSES[role] || "role-user";
 }
 
-export function statusLabel(status) {
-  return status === "disabled" ? "已禁用" : "正常";
-}
-
 export function initials(name) {
   const text = String(name ?? "").trim();
   if (!text) return "?";
@@ -95,6 +91,47 @@ export function formatPercent(value) {
 
 export function progressClass(value) {
   return Number(value) >= 85 ? "progress-fill warn" : "progress-fill";
+}
+
+export function createUploadProgress(label = "准备上传…") {
+  const wrapper = document.createElement("div");
+  wrapper.className = "upload-progress";
+  wrapper.hidden = true;
+  wrapper.innerHTML = `
+    <div class="upload-progress-meta">
+      <span data-progress-label>${escapeHtml(label)}</span>
+      <span data-progress-percent>0%</span>
+    </div>
+    <div class="progress-track"><div class="progress-fill" data-progress-fill style="width:0%"></div></div>
+  `;
+  const labelElement = wrapper.querySelector("[data-progress-label]");
+  const percentElement = wrapper.querySelector("[data-progress-percent]");
+  const fillElement = wrapper.querySelector("[data-progress-fill]");
+
+  return {
+    element: wrapper,
+    show(text = label) {
+      if (text) labelElement.textContent = text;
+      wrapper.hidden = false;
+    },
+    update({ loaded, total, percent }) {
+      const value = Math.max(0, Math.min(100, Number(percent) || 0));
+      fillElement.style.width = `${value}%`;
+      percentElement.textContent = `${Math.floor(value)}%`;
+      labelElement.textContent = `${formatBytes(loaded)} / ${formatBytes(total)}`;
+    },
+    finish(text = "上传完成，正在处理…") {
+      fillElement.style.width = "100%";
+      percentElement.textContent = "100%";
+      labelElement.textContent = text;
+    },
+    reset() {
+      wrapper.hidden = true;
+      fillElement.style.width = "0%";
+      percentElement.textContent = "0%";
+      labelElement.textContent = label;
+    },
+  };
 }
 
 export function debounce(fn, wait = 300) {

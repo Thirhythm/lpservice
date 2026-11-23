@@ -87,12 +87,53 @@ export const api = {
   delete(path) {
     return request(path, { method: "DELETE" });
   },
-  upload(path, file, overwrite = false) {
+  upload(path, file, overwrite = false, onProgress = null) {
     const url = `${path}${path.includes("?") ? "&" : "?"}overwrite=${overwrite ? "true" : "false"}`;
-    return request(url, {
-      method: "PUT",
-      body: file,
-      headers: { "Content-Type": "application/octet-stream" },
-    });
+    return uploadRequest(url, file, onProgress);
   },
 };
+
+function uploadRequest(url, file, onProgress) {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open("PUT", url);
+    if (authToken) xhr.setRequestHeader("Authorization", `Bearer ${authToken}`);
+    xhr.setRequestHeader("Content-Type", "application/octet-stream");
+
+    if (typeof onProgress === "function") {
+      xhr.upload.addEventListener("progress", (event) => {
+        const total = event.lengthComputable ? event.total : file.size;
+        const percent = total > 0 ? Math.min(100, (event.loaded / total) * 100) : 0;
+        onProgress({ loaded: event.loaded, total, percent });
+      });
+    }
+
+    xhr.addEventListener("load", () => {
+      const text = xhr.responseText || "";
+      let payload = null;
+      if (text) {
+        try {
+          payload = JSON.parse(text);
+        } catch {
+          payload = null;
+        }
+      }
+      if (xhr.status < 200 || xhr.status >= 300) {
+        if (xhr.status === 401 && authToken) {
+          authToken = null;
+          unauthorizedHandler();
+        }
+        const message =
+          payload?.message || payload?.error || `请求失败（HTTP ${xhr.status}）`;
+        reject(new ApiError(message, xhr.status, payload?.error || "request_failed", payload));
+        return;
+      }
+      resolve(payload);
+    });
+    xhr.addEventListener("error", () => {
+      reject(new ApiError("网络连接失败，请检查服务是否可用。", 0, "network_error"));
+    });
+
+    xhr.send(file);
+  });
+}

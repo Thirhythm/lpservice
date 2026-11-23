@@ -2,7 +2,7 @@ import { mkdirSync } from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
-export const SCHEMA_VERSION = 3;
+export const SCHEMA_VERSION = 6;
 
 const USERS_COLUMNS = `
   id TEXT PRIMARY KEY,
@@ -13,9 +13,25 @@ const USERS_COLUMNS = `
   password_hash TEXT NOT NULL,
   role TEXT NOT NULL CHECK (role IN ('superadmin', 'admin', 'reviewer', 'user')),
   status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'disabled')),
+  banned_until TEXT,
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL
 `;
+
+const VERIFICATION_CODES_TABLE = `
+CREATE TABLE IF NOT EXISTS verification_codes (
+  email_lower TEXT NOT NULL,
+  purpose TEXT NOT NULL CHECK (purpose IN ('register', 'reset', 'email-change')),
+  code_hash TEXT NOT NULL,
+  attempts INTEGER NOT NULL DEFAULT 0,
+  sent_at TEXT NOT NULL,
+  expires_at TEXT NOT NULL,
+  PRIMARY KEY (email_lower, purpose)
+);
+`;
+
+const VERIFICATION_CODES_INDEX =
+  "CREATE INDEX IF NOT EXISTS idx_verification_expires ON verification_codes(expires_at);";
 
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS users (${USERS_COLUMNS});
@@ -76,6 +92,9 @@ CREATE TABLE IF NOT EXISTS settings (
   value TEXT NOT NULL,
   updated_at TEXT NOT NULL
 );
+
+${VERIFICATION_CODES_TABLE}
+${VERIFICATION_CODES_INDEX}
 `;
 
 export function openDatabase(dbPath: string): DatabaseSync {
@@ -104,6 +123,8 @@ function migrate(db: DatabaseSync): void {
   rebuildUsersForSuperAdmin(db);
   db.exec(SCHEMA);
   addMailCreatorColumn(db);
+  addUserBannedUntilColumn(db);
+  addEmailChangeVerificationPurpose(db);
   if (current < SCHEMA_VERSION) {
     db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
   }
@@ -137,6 +158,43 @@ function rebuildUsersForSuperAdmin(db: DatabaseSync): void {
     }
   } finally {
     db.exec("PRAGMA foreign_keys = ON");
+  }
+}
+
+function addUserBannedUntilColumn(db: DatabaseSync): void {
+  const columns = db.prepare("PRAGMA table_info(users)").all() as unknown as Array<{
+    name: string;
+  }>;
+  if (columns.length === 0) return;
+  if (columns.some((column) => column.name === "banned_until")) return;
+  db.exec("ALTER TABLE users ADD COLUMN banned_until TEXT");
+}
+
+function addEmailChangeVerificationPurpose(db: DatabaseSync): void {
+  const existing = db
+    .prepare(
+      "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'verification_codes'",
+    )
+    .get() as unknown as { sql: string } | undefined;
+  if (!existing || existing.sql.includes("'email-change'")) return;
+
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    db.exec("DROP INDEX IF EXISTS idx_verification_expires");
+    db.exec("ALTER TABLE verification_codes RENAME TO verification_codes_v5");
+    db.exec(VERIFICATION_CODES_TABLE);
+    db.exec(
+      `INSERT INTO verification_codes
+         (email_lower, purpose, code_hash, attempts, sent_at, expires_at)
+       SELECT email_lower, purpose, code_hash, attempts, sent_at, expires_at
+         FROM verification_codes_v5`,
+    );
+    db.exec("DROP TABLE verification_codes_v5");
+    db.exec(VERIFICATION_CODES_INDEX);
+    db.exec("COMMIT");
+  } catch (error) {
+    db.exec("ROLLBACK");
+    throw error;
   }
 }
 

@@ -7,6 +7,7 @@ import path from "node:path";
 import test from "node:test";
 import { AccountService, type AccountUser } from "../src/accounts.js";
 import { buildApp } from "../src/app.js";
+import { ChartService } from "../src/charts.js";
 import { CloudService } from "../src/cloud.js";
 import type { Config } from "../src/config.js";
 import { openDatabase } from "../src/database.js";
@@ -15,6 +16,9 @@ import { MailService } from "../src/mails.js";
 import { ServiceStateStore } from "../src/service-state.js";
 import { Sha256Service } from "../src/sha256.js";
 import { SystemMetricsService } from "../src/system-metrics.js";
+import { ALLOWED_EMAIL_DOMAINS } from "../src/validation.js";
+import { VerificationService } from "../src/verification.js";
+import { fakeMail } from "./fake-mail.js";
 import { FakeOpenList } from "./fake-openlist.js";
 import { installDefaultApiKey } from "./test-api-key.js";
 
@@ -26,7 +30,7 @@ interface SessionBody {
   user: AccountUser;
 }
 
-async function createHarness() {
+async function createHarness(options: { now?: () => Date } = {}) {
   const directory = await mkdtemp(path.join(tmpdir(), "lpserver-dashboard-"));
   const localRoot = path.join(directory, "openlist");
   const cachePath = path.join(directory, "data", "hash-cache.json");
@@ -65,11 +69,27 @@ async function createHarness() {
     adminEmails: config.accounts.adminEmails,
     superAdminEmails: config.accounts.superAdminEmails,
     tokenTtlDays: config.accounts.tokenTtlDays,
+    allowedEmailDomains: new Set([...ALLOWED_EMAIL_DOMAINS, "example.com"]),
+    now: options.now,
+  });
+  const verification = new VerificationService({
+    db,
+    mail: fakeMail,
+    emailExists: (email) => accounts.emailExists(email),
+    allowedDomains: new Set([...ALLOWED_EMAIL_DOMAINS, "example.com"]),
+    now: options.now,
   });
   const mails = new MailService({ db });
   const openlist = new FakeOpenList();
   const cloud = new CloudService({
     openlist,
+    basePath: config.openlist.basePath,
+    uploadMaxBytes: config.cloud.uploadMaxBytes,
+    taskTimeoutMs: config.cloud.taskTimeoutMs,
+  });
+  const charts = new ChartService({
+    openlist,
+    localRoot,
     basePath: config.openlist.basePath,
     uploadMaxBytes: config.cloud.uploadMaxBytes,
     taskTimeoutMs: config.cloud.taskTimeoutMs,
@@ -81,8 +101,10 @@ async function createHarness() {
     openlist,
     sha256,
     accounts,
+    verification,
     mails,
     cloud,
+    charts,
     serviceState,
     systemMetrics,
   });
@@ -104,10 +126,17 @@ async function register(
   username: string,
   email: string,
 ): Promise<SessionBody> {
+  const codeResponse = await app.inject({
+    method: "POST",
+    url: "/api/account/register/code",
+    payload: { email },
+  });
+  assert.equal(codeResponse.statusCode, 200, codeResponse.body);
+
   const response = await app.inject({
     method: "POST",
     url: "/api/account/register",
-    payload: { username, email, password: PASSWORD },
+    payload: { username, email, password: PASSWORD, code: fakeMail.lastCode(email) },
   });
   assert.equal(response.statusCode, 201, response.body);
   return response.json() as SessionBody;
@@ -282,7 +311,7 @@ test("admins can list users but cannot change roles", async (t) => {
   assert.equal(root.user.role, "superadmin");
 });
 
-test("admins can only enable, disable or delete user accounts", async (t) => {
+test("admins can ban, unban, edit or delete user accounts", async (t) => {
   const harness = await createHarness();
   t.after(() => harness.close());
 
@@ -299,22 +328,24 @@ test("admins can only enable, disable or delete user accounts", async (t) => {
     "admin",
   );
 
-  const disabled = await harness.app.inject({
+  const banned = await harness.app.inject({
     method: "PATCH",
-    url: `/api/admin/users/${userOne.user.id}/status`,
+    url: `/api/admin/users/${userOne.user.id}/ban`,
     headers: auth(admin.token),
-    payload: { status: "disabled" },
+    payload: { durationDays: 7 },
   });
-  assert.equal(disabled.statusCode, 200, disabled.body);
-  assert.equal(disabled.json<{ user: AccountUser }>().user.status, "disabled");
+  assert.equal(banned.statusCode, 200, banned.body);
+  const bannedUser = banned.json<{ user: AccountUser }>().user;
+  assert.equal(bannedUser.status, "disabled");
+  assert.ok(bannedUser.bannedUntil);
 
   const blockedLogin = await harness.app.inject({
     method: "POST",
     url: "/api/account/login",
-    payload: { identifier: "user1", password: PASSWORD },
+    payload: { email: "user1@example.com", password: PASSWORD },
   });
   assert.equal(blockedLogin.statusCode, 403);
-  assert.equal((blockedLogin.json() as { error: string }).error, "account_disabled");
+  assert.equal((blockedLogin.json() as { error: string }).error, "account_banned");
 
   const blockedSession = await harness.app.inject({
     method: "GET",
@@ -323,23 +354,48 @@ test("admins can only enable, disable or delete user accounts", async (t) => {
   });
   assert.equal(blockedSession.statusCode, 401);
 
-  const invalidStatus = await harness.app.inject({
+  const invalidDuration = await harness.app.inject({
     method: "PATCH",
-    url: `/api/admin/users/${userOne.user.id}/status`,
+    url: `/api/admin/users/${userOne.user.id}/ban`,
     headers: auth(admin.token),
-    payload: { status: "suspended" },
+    payload: { durationDays: 0 },
   });
-  assert.equal(invalidStatus.statusCode, 400);
-  assert.equal((invalidStatus.json() as { error: string }).error, "invalid_status");
+  assert.equal(invalidDuration.statusCode, 400);
+  assert.equal((invalidDuration.json() as { error: string }).error, "invalid_duration");
+
+  const unbanned = await harness.app.inject({
+    method: "PATCH",
+    url: `/api/admin/users/${userOne.user.id}/unban`,
+    headers: auth(admin.token),
+  });
+  assert.equal(unbanned.statusCode, 200, unbanned.body);
+  const unbannedUser = unbanned.json<{ user: AccountUser }>().user;
+  assert.equal(unbannedUser.status, "active");
+  assert.equal(unbannedUser.bannedUntil, null);
+
+  const loginAfterUnban = await harness.app.inject({
+    method: "POST",
+    url: "/api/account/login",
+    payload: { email: "user1@example.com", password: PASSWORD },
+  });
+  assert.equal(loginAfterUnban.statusCode, 200, loginAfterUnban.body);
 
   for (const target of [reviewerAccount.user, anotherAdmin, root.user, admin.user]) {
     const response = await harness.app.inject({
       method: "PATCH",
-      url: `/api/admin/users/${target.id}/status`,
+      url: `/api/admin/users/${target.id}/ban`,
       headers: auth(admin.token),
-      payload: { status: "disabled" },
+      payload: { durationDays: null },
     });
     assert.equal(response.statusCode, 403, `${target.username} should be protected`);
+
+    const edit = await harness.app.inject({
+      method: "PATCH",
+      url: `/api/admin/users/${target.id}/profile`,
+      headers: auth(admin.token),
+      payload: { username: `${target.username}x` },
+    });
+    assert.equal(edit.statusCode, 403, `${target.username} should be protected from edits`);
   }
 
   const deleted = await harness.app.inject({
@@ -352,7 +408,7 @@ test("admins can only enable, disable or delete user accounts", async (t) => {
   const loginAfterDelete = await harness.app.inject({
     method: "POST",
     url: "/api/account/login",
-    payload: { identifier: "user2", password: PASSWORD },
+    payload: { email: "user2@example.com", password: PASSWORD },
   });
   assert.equal(loginAfterDelete.statusCode, 401);
 
@@ -371,6 +427,131 @@ test("admins can only enable, disable or delete user accounts", async (t) => {
   assert.equal(deleteSelf.statusCode, 403);
 });
 
+test("temporary bans expire automatically", async (t) => {
+  let current = new Date("2026-01-01T00:00:00.000Z");
+  const harness = await createHarness({ now: () => current });
+  t.after(() => harness.close());
+
+  const admin = await register(harness.app, "admin", "admin@example.com");
+  const user = await register(harness.app, "user1", "user1@example.com");
+
+  const banned = await harness.app.inject({
+    method: "PATCH",
+    url: `/api/admin/users/${user.user.id}/ban`,
+    headers: auth(admin.token),
+    payload: { durationDays: 1 },
+  });
+  assert.equal(banned.statusCode, 200, banned.body);
+  assert.equal(
+    banned.json<{ user: AccountUser }>().user.bannedUntil,
+    "2026-01-02T00:00:00.000Z",
+  );
+
+  current = new Date("2026-01-01T12:00:00.000Z");
+  const stillBanned = await harness.app.inject({
+    method: "POST",
+    url: "/api/account/login",
+    payload: { email: "user1@example.com", password: PASSWORD },
+  });
+  assert.equal(stillBanned.statusCode, 403);
+
+  current = new Date("2026-01-02T00:00:01.000Z");
+  const loginAfterExpiry = await harness.app.inject({
+    method: "POST",
+    url: "/api/account/login",
+    payload: { email: "user1@example.com", password: PASSWORD },
+  });
+  assert.equal(loginAfterExpiry.statusCode, 200, loginAfterExpiry.body);
+
+  const listed = await harness.app.inject({
+    method: "GET",
+    url: "/api/admin/users?search=user1",
+    headers: auth(admin.token),
+  });
+  assert.equal(listed.statusCode, 200, listed.body);
+  const listedUser = listed.json<{ users: AccountUser[] }>().users[0] as AccountUser;
+  assert.equal(listedUser.status, "active");
+  assert.equal(listedUser.bannedUntil, null);
+});
+
+test("admins can edit user profile and password", async (t) => {
+  const harness = await createHarness();
+  t.after(() => harness.close());
+
+  const root = await register(harness.app, "root", "root@example.com");
+  const admin = await register(harness.app, "admin", "admin@example.com");
+  const user = await register(harness.app, "user1", "user1@example.com");
+
+  const blockedEmail = await harness.app.inject({
+    method: "PATCH",
+    url: `/api/admin/users/${user.user.id}/profile`,
+    headers: auth(admin.token),
+    payload: { email: "renamed@example.org" },
+  });
+  assert.equal(blockedEmail.statusCode, 400);
+  assert.equal((blockedEmail.json() as { error: string }).error, "email_not_allowed");
+
+  const updated = await harness.app.inject({
+    method: "PATCH",
+    url: `/api/admin/users/${user.user.id}/profile`,
+    headers: auth(admin.token),
+    payload: {
+      username: "renamed",
+      email: "renamed@example.com",
+      password: "newpassword123",
+    },
+  });
+  assert.equal(updated.statusCode, 200, updated.body);
+  const updatedUser = updated.json<{ user: AccountUser }>().user;
+  assert.equal(updatedUser.username, "renamed");
+  assert.equal(updatedUser.email, "renamed@example.com");
+
+  const revoked = await harness.app.inject({
+    method: "GET",
+    url: "/api/account/me",
+    headers: auth(user.token),
+  });
+  assert.equal(revoked.statusCode, 401);
+
+  const oldCredentials = await harness.app.inject({
+    method: "POST",
+    url: "/api/account/login",
+    payload: { email: "user1@example.com", password: PASSWORD },
+  });
+  assert.equal(oldCredentials.statusCode, 401);
+
+  const newCredentials = await harness.app.inject({
+    method: "POST",
+    url: "/api/account/login",
+    payload: { email: "renamed@example.com", password: "newpassword123" },
+  });
+  assert.equal(newCredentials.statusCode, 200, newCredentials.body);
+
+  const duplicate = await harness.app.inject({
+    method: "PATCH",
+    url: `/api/admin/users/${user.user.id}/profile`,
+    headers: auth(admin.token),
+    payload: { username: "root" },
+  });
+  assert.equal(duplicate.statusCode, 409);
+
+  const selfEdit = await harness.app.inject({
+    method: "PATCH",
+    url: `/api/admin/users/${admin.user.id}/profile`,
+    headers: auth(admin.token),
+    payload: { username: "adminx" },
+  });
+  assert.equal(selfEdit.statusCode, 403);
+
+  const superadminTarget = await harness.app.inject({
+    method: "PATCH",
+    url: `/api/admin/users/${root.user.id}/profile`,
+    headers: auth(admin.token),
+    payload: { username: "rootx" },
+  });
+  assert.equal(superadminTarget.statusCode, 403);
+});
+
 test("superadmins manage every non-superadmin account but cannot modify superadmins", async (t) => {
   const harness = await createHarness();
   t.after(() => harness.close());
@@ -379,21 +560,22 @@ test("superadmins manage every non-superadmin account but cannot modify superadm
   const rootTwo = await register(harness.app, "root2", "root2@example.com");
   const admin = await register(harness.app, "admin", "admin@example.com");
 
-  const disabled = await harness.app.inject({
+  const banned = await harness.app.inject({
     method: "PATCH",
-    url: `/api/admin/users/${admin.user.id}/status`,
+    url: `/api/admin/users/${admin.user.id}/ban`,
     headers: auth(root.token),
-    payload: { status: "disabled" },
+    payload: { durationDays: 30 },
   });
-  assert.equal(disabled.statusCode, 200, disabled.body);
+  assert.equal(banned.statusCode, 200, banned.body);
+  assert.equal(banned.json<{ user: AccountUser }>().user.status, "disabled");
 
-  const reenabled = await harness.app.inject({
+  const unbanned = await harness.app.inject({
     method: "PATCH",
-    url: `/api/admin/users/${admin.user.id}/status`,
+    url: `/api/admin/users/${admin.user.id}/unban`,
     headers: auth(root.token),
-    payload: { status: "active" },
   });
-  assert.equal(reenabled.statusCode, 200, reenabled.body);
+  assert.equal(unbanned.statusCode, 200, unbanned.body);
+  assert.equal(unbanned.json<{ user: AccountUser }>().user.status, "active");
 
   const deletedAdmin = await harness.app.inject({
     method: "DELETE",
@@ -405,18 +587,69 @@ test("superadmins manage every non-superadmin account but cannot modify superadm
   for (const target of [root.user, rootTwo.user]) {
     const response = await harness.app.inject({
       method: "PATCH",
-      url: `/api/admin/users/${target.id}/status`,
+      url: `/api/admin/users/${target.id}/ban`,
       headers: auth(root.token),
-      payload: { status: "disabled" },
+      payload: { durationDays: 7 },
     });
     assert.equal(response.statusCode, 403);
   }
+});
 
-  const protectedSuperadmin = await harness.app.inject({
+test("superadmins can grant and revoke the superadmin role", async (t) => {
+  const harness = await createHarness();
+  t.after(() => harness.close());
+
+  const root = await register(harness.app, "root", "root@example.com");
+  const admin = await register(harness.app, "admin", "admin@example.com");
+  const user = await register(harness.app, "user1", "user1@example.com");
+
+  const adminPromote = await harness.app.inject({
     method: "PATCH",
-    url: `/api/admin/users/${rootTwo.user.id}/status`,
-    headers: auth(root.token),
-    payload: { status: "disabled" },
+    url: `/api/superadmin/users/${user.user.id}/role`,
+    headers: auth(admin.token),
+    payload: { role: "superadmin" },
   });
-  assert.equal(protectedSuperadmin.statusCode, 403);
+  assert.equal(adminPromote.statusCode, 403);
+
+  const promoted = await harness.app.inject({
+    method: "PATCH",
+    url: `/api/superadmin/users/${admin.user.id}/role`,
+    headers: auth(root.token),
+    payload: { role: "superadmin" },
+  });
+  assert.equal(promoted.statusCode, 200, promoted.body);
+  assert.equal(promoted.json<{ user: AccountUser }>().user.role, "superadmin");
+
+  const secondPromote = await harness.app.inject({
+    method: "PATCH",
+    url: `/api/superadmin/users/${user.user.id}/role`,
+    headers: auth(admin.token),
+    payload: { role: "superadmin" },
+  });
+  assert.equal(secondPromote.statusCode, 200, secondPromote.body);
+  assert.equal(secondPromote.json<{ user: AccountUser }>().user.role, "superadmin");
+
+  const demoted = await harness.app.inject({
+    method: "PATCH",
+    url: `/api/superadmin/users/${admin.user.id}/role`,
+    headers: auth(root.token),
+    payload: { role: "admin" },
+  });
+  assert.equal(demoted.statusCode, 200, demoted.body);
+  assert.equal(demoted.json<{ user: AccountUser }>().user.role, "admin");
+
+  const demotedAccess = await harness.app.inject({
+    method: "GET",
+    url: "/api/superadmin/users",
+    headers: auth(admin.token),
+  });
+  assert.equal(demotedAccess.statusCode, 403);
+
+  const selfDemote = await harness.app.inject({
+    method: "PATCH",
+    url: `/api/superadmin/users/${root.user.id}/role`,
+    headers: auth(root.token),
+    payload: { role: "user" },
+  });
+  assert.equal(selfDemote.statusCode, 403);
 });

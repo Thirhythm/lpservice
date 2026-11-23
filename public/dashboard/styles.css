@@ -738,6 +738,69 @@ a {
   text-align: center;
 }
 
+.login-links {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 14px;
+  margin-top: -4px;
+}
+
+.login-link {
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--primary);
+  font: inherit;
+  font-size: 14px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.login-link:hover {
+  text-decoration: underline;
+}
+
+.login-link:disabled {
+  color: var(--on-surface-variant);
+  cursor: default;
+  text-decoration: none;
+}
+
+.login-link-divider {
+  width: 1px;
+  height: 14px;
+  background: var(--outline-variant);
+}
+
+.auth-form {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.code-row {
+  display: flex;
+  align-items: flex-end;
+  gap: 10px;
+}
+
+.code-row .text-field {
+  flex: 1;
+  min-width: 0;
+}
+
+.code-row .md-button {
+  flex: none;
+  min-height: 56px;
+}
+
+.dialog-hint {
+  margin: 0;
+  color: var(--on-surface-variant);
+  font-size: 12px;
+}
+
 /* App shell */
 
 .app-shell {
@@ -865,8 +928,37 @@ a {
   display: flex;
   align-items: center;
   gap: 12px;
+  width: 100%;
   min-width: 0;
-  padding: 6px 10px;
+  padding: 8px 10px;
+  border: none;
+  border-radius: 14px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  transition: background-color 160ms ease;
+}
+
+.account-block:hover {
+  background: var(--surface-container-high);
+}
+
+.account-block:focus-visible {
+  outline: 2px solid var(--primary);
+  outline-offset: 2px;
+}
+
+.account-chevron {
+  display: inline-flex;
+  margin-left: auto;
+  color: var(--on-surface-variant);
+}
+
+.account-chevron .icon {
+  width: 18px;
+  height: 18px;
 }
 
 .avatar {
@@ -1289,6 +1381,80 @@ a {
   box-shadow: var(--shadow-1);
 }
 
+.account-card {
+  padding-bottom: 8px;
+}
+
+.account-hero {
+  display: flex;
+  align-items: center;
+  gap: 18px;
+  min-width: 0;
+  padding: 28px 28px 24px;
+}
+
+.account-avatar {
+  width: 64px;
+  height: 64px;
+  border-radius: 20px;
+  font-size: 22px;
+}
+
+.account-hero-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.account-hero-copy strong,
+.account-hero-copy span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.account-hero-copy strong {
+  font-size: 20px;
+  font-weight: 600;
+}
+
+.account-hero-copy span {
+  color: var(--on-surface-variant);
+  font-size: 13px;
+}
+
+.account-meta {
+  display: flex;
+  flex-direction: column;
+  margin: 0;
+  padding: 0 28px;
+  border-top: 1px solid var(--outline-variant);
+}
+
+.account-meta-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 16px 0;
+  border-bottom: 1px solid var(--outline-variant);
+}
+
+.account-meta-row:last-child {
+  border-bottom: none;
+}
+
+.account-meta dt {
+  color: var(--on-surface-variant);
+  font-size: 13px;
+}
+
+.account-meta dd {
+  margin: 0;
+  font-size: 14px;
+}
+
 .table-wrap {
   overflow: auto;
 }
@@ -1646,6 +1812,97 @@ a {
 .file-path {
   color: var(--on-surface-variant);
   font-size: 11px;
+}
+
+.charts-table .col-modified {
+  white-space: nowrap;
+}
+
+.charts-table .col-status {
+  width: 120px;
+}
+
+.upload-card {
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
+  padding: 28px;
+}
+
+.upload-drop {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  min-height: 200px;
+  padding: 32px 20px;
+  border: 1.5px dashed var(--outline-variant);
+  border-radius: 20px;
+  background: var(--surface-container);
+  cursor: pointer;
+  text-align: center;
+  transition:
+    border-color 140ms ease,
+    background-color 140ms ease;
+}
+
+.upload-drop:hover,
+.upload-drop.dragover {
+  border-color: var(--primary);
+  background: var(--primary-container);
+}
+
+.upload-drop input[type="file"] {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  opacity: 0;
+  pointer-events: none;
+}
+
+.upload-drop-icon {
+  display: grid;
+  place-items: center;
+  width: 64px;
+  height: 64px;
+  border-radius: 20px;
+  background: var(--primary-container);
+  color: var(--on-primary-container);
+}
+
+.upload-drop-icon .icon {
+  width: 30px;
+  height: 30px;
+}
+
+.upload-drop strong {
+  overflow: hidden;
+  max-width: 100%;
+  font-size: 15px;
+  font-weight: 600;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.upload-actions {
+  justify-content: flex-end;
+}
+
+.upload-progress {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.upload-progress-meta {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+  color: var(--on-surface-variant);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
 }
 
 .picker {
@@ -2190,6 +2447,27 @@ dialog.md-dialog::backdrop {
 
   .cloud-table .file-copy {
     max-width: 220px;
+  }
+
+  .charts-table {
+    min-width: 0;
+  }
+
+  .charts-table .col-modified {
+    display: none;
+  }
+
+  .charts-table thead th,
+  .charts-table tbody td {
+    padding: 12px 10px;
+  }
+
+  .charts-table .file-copy {
+    max-width: 180px;
+  }
+
+  .charts-table .col-status {
+    width: auto;
   }
 
   .top-app-bar {

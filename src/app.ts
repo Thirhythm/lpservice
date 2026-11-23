@@ -3,6 +3,8 @@ import { AccountError, type AccountService } from "./accounts.js";
 import { registerAccountRoutes } from "./account-routes.js";
 import { registerAdminUserRoutes } from "./admin-user-routes.js";
 import { createApiKeyGuard, createGlobalApiKeyGuard } from "./auth.js";
+import { registerChartRoutes } from "./chart-routes.js";
+import { ChartError, type ChartService } from "./charts.js";
 import { CloudError, type CloudService } from "./cloud.js";
 import { registerCloudRoutes } from "./cloud-routes.js";
 import type { Config } from "./config.js";
@@ -12,18 +14,22 @@ import { MailError, type MailService } from "./mails.js";
 import { ModuleError, resolveModule } from "./modules.js";
 import { OpenListError, type OpenListCloudApi } from "./openlist.js";
 import { buildDownloadUrl, displayOpenlistPath, joinOpenlistPath } from "./paths.js";
+import { resolveDownloadBase } from "./request-url.js";
 import type { ServiceStateStore } from "./service-state.js";
 import { HashComputationError, type Sha256Service } from "./sha256.js";
 import { registerSuperAdminRoutes } from "./superadmin-routes.js";
 import { SystemMetricsService } from "./system-metrics.js";
+import { VerificationError, type VerificationService } from "./verification.js";
 
 export interface AppDependencies {
   config: Config;
   openlist: OpenListCloudApi;
   sha256: Sha256Service;
   accounts: AccountService;
+  verification: VerificationService;
   mails: MailService;
   cloud: CloudService;
+  charts: ChartService;
   serviceState: ServiceStateStore;
   systemMetrics?: SystemMetricsService;
 }
@@ -33,7 +39,7 @@ interface ModuleQuery {
 }
 
 export async function buildApp(dependencies: AppDependencies): Promise<FastifyInstance> {
-  const { config, openlist, sha256, accounts, mails, cloud, serviceState } =
+  const { config, openlist, sha256, accounts, verification, mails, cloud, charts, serviceState } =
     dependencies;
   const systemMetrics =
     dependencies.systemMetrics ??
@@ -61,9 +67,24 @@ export async function buildApp(dependencies: AppDependencies): Promise<FastifyIn
 
   app.get("/healthz", async () => ({ status: "ok" }));
 
-  registerAccountRoutes(app, accounts, serviceState);
+  registerAccountRoutes(app, accounts, verification, serviceState);
   registerMailRoutes(app, accounts, mails, serviceState);
-  registerCloudRoutes(app, accounts, cloud, serviceState, config.cloud.uploadMaxBytes);
+  registerCloudRoutes(
+    app,
+    accounts,
+    cloud,
+    serviceState,
+    config.cloud.uploadMaxBytes,
+    config.openlist.publicUrl,
+  );
+  registerChartRoutes(
+    app,
+    accounts,
+    charts,
+    serviceState,
+    config.cloud.uploadMaxBytes,
+    config.openlist.publicUrl,
+  );
   registerAdminUserRoutes(app, accounts, serviceState);
   registerSuperAdminRoutes(app, accounts, serviceState);
   registerDashboardRoutes(app, accounts, serviceState, systemMetrics);
@@ -75,10 +96,8 @@ export async function buildApp(dependencies: AppDependencies): Promise<FastifyIn
       config.openlist.basePath,
     );
 
-    const [files, siteUrl] = await Promise.all([
-      openlist.listFiles(module.openlistPath),
-      openlist.getSiteUrl(),
-    ]);
+    const siteUrl = resolveDownloadBase(request, config.openlist.publicUrl);
+    const files = await openlist.listFiles(module.openlistPath);
 
     const items = files
       .filter((file) => !file.is_dir)
@@ -155,12 +174,22 @@ export async function buildApp(dependencies: AppDependencies): Promise<FastifyIn
         .code(error.statusCode)
         .send({ error: error.code, message: error.message, ...error.details });
     }
+    if (error instanceof VerificationError) {
+      return reply
+        .code(error.statusCode)
+        .send({ error: error.code, message: error.message, ...error.details });
+    }
     if (error instanceof MailError) {
       return reply
         .code(error.statusCode)
         .send({ error: error.code, message: error.message, ...error.details });
     }
     if (error instanceof CloudError) {
+      return reply
+        .code(error.statusCode)
+        .send({ error: error.code, message: error.message });
+    }
+    if (error instanceof ChartError) {
       return reply
         .code(error.statusCode)
         .send({ error: error.code, message: error.message });

@@ -7,6 +7,7 @@ import path from "node:path";
 import test from "node:test";
 import { AccountService } from "../src/accounts.js";
 import { buildApp } from "../src/app.js";
+import { ChartService } from "../src/charts.js";
 import { CloudService } from "../src/cloud.js";
 import type { Config } from "../src/config.js";
 import { openDatabase } from "../src/database.js";
@@ -14,6 +15,9 @@ import { HashCache } from "../src/hash.js";
 import { MailService } from "../src/mails.js";
 import { ServiceStateStore } from "../src/service-state.js";
 import { Sha256Service } from "../src/sha256.js";
+import { ALLOWED_EMAIL_DOMAINS } from "../src/validation.js";
+import { VerificationService } from "../src/verification.js";
+import { fakeMail } from "./fake-mail.js";
 import { FakeOpenList } from "./fake-openlist.js";
 import { installDefaultApiKey } from "./test-api-key.js";
 
@@ -69,6 +73,14 @@ async function createHarness(options: HarnessOptions = {}) {
     adminEmails,
     superAdminEmails,
     tokenTtlDays: config.accounts.tokenTtlDays,
+    allowedEmailDomains: new Set([...ALLOWED_EMAIL_DOMAINS, "example.com"]),
+    now: options.now,
+  });
+  const verification = new VerificationService({
+    db,
+    mail: fakeMail,
+    emailExists: (email) => accounts.emailExists(email),
+    allowedDomains: new Set([...ALLOWED_EMAIL_DOMAINS, "example.com"]),
     now: options.now,
   });
   const mails = new MailService({ db, now: options.now });
@@ -79,14 +91,23 @@ async function createHarness(options: HarnessOptions = {}) {
     uploadMaxBytes: config.cloud.uploadMaxBytes,
     taskTimeoutMs: config.cloud.taskTimeoutMs,
   });
+  const charts = new ChartService({
+    openlist,
+    localRoot,
+    basePath: config.openlist.basePath,
+    uploadMaxBytes: config.cloud.uploadMaxBytes,
+    taskTimeoutMs: config.cloud.taskTimeoutMs,
+  });
   const serviceState = new ServiceStateStore({ db });
   const app = await buildApp({
     config,
     openlist,
     sha256,
     accounts,
+    verification,
     mails,
     cloud,
+    charts,
     serviceState,
   });
   const rawInject = installDefaultApiKey(app, API_KEY);
@@ -109,21 +130,50 @@ type RegisterBody = {
   user: { id: string; username: string; email: string; role: string; status: string };
 };
 
+async function requestCode(
+  app: Awaited<ReturnType<typeof createHarness>>["app"],
+  email: string,
+) {
+  const response = await app.inject({
+    method: "POST",
+    url: "/api/account/register/code",
+    payload: { email },
+  });
+  assert.equal(response.statusCode, 200, response.body);
+  return fakeMail.lastCode(email);
+}
+
+async function requestEmailChangeCode(
+  app: Awaited<ReturnType<typeof createHarness>>["app"],
+  token: string,
+  email: string,
+) {
+  const response = await app.inject({
+    method: "POST",
+    url: "/api/account/email-change/code",
+    headers: { authorization: `Bearer ${token}` },
+    payload: { email },
+  });
+  assert.equal(response.statusCode, 200, response.body);
+  return fakeMail.lastCode(email);
+}
+
 async function register(
   app: Awaited<ReturnType<typeof createHarness>>["app"],
   username: string,
   email: string,
 ) {
+  const code = await requestCode(app, email);
   const response = await app.inject({
     method: "POST",
     url: "/api/account/register",
-    payload: { username, email, password: PASSWORD },
+    payload: { username, email, password: PASSWORD, code },
   });
   assert.equal(response.statusCode, 201, response.body);
   return response.json() as RegisterBody;
 }
 
-test("register, login by username or email, me and logout", async (t) => {
+test("register, login by email, me and logout", async (t) => {
   const harness = await createHarness();
   t.after(() => harness.close());
 
@@ -134,20 +184,27 @@ test("register, login by username or email, me and logout", async (t) => {
   assert.equal(registered.user.status, "active");
   assert.ok(registered.token.length > 20);
 
-  for (const identifier of ["alice", "alice@example.com", "ALICE@EXAMPLE.COM"]) {
+  for (const email of ["alice@example.com", "ALICE@EXAMPLE.COM"]) {
     const response = await harness.app.inject({
       method: "POST",
       url: "/api/account/login",
-      payload: { identifier, password: PASSWORD },
+      payload: { email, password: PASSWORD },
     });
     assert.equal(response.statusCode, 200, response.body);
     assert.equal((response.json() as RegisterBody).user.username, "Alice");
   }
 
+  const usernameLogin = await harness.app.inject({
+    method: "POST",
+    url: "/api/account/login",
+    payload: { identifier: "alice", password: PASSWORD },
+  });
+  assert.equal(usernameLogin.statusCode, 400);
+
   const wrongPassword = await harness.app.inject({
     method: "POST",
     url: "/api/account/login",
-    payload: { identifier: "alice", password: "wrong-password" },
+    payload: { email: "alice@example.com", password: "wrong-password" },
   });
   assert.equal(wrongPassword.statusCode, 401);
   assert.equal((wrongPassword.json() as { error: string }).error, "invalid_credentials");
@@ -155,7 +212,7 @@ test("register, login by username or email, me and logout", async (t) => {
   const unknown = await harness.app.inject({
     method: "POST",
     url: "/api/account/login",
-    payload: { identifier: "nobody", password: PASSWORD },
+    payload: { email: "nobody@example.com", password: PASSWORD },
   });
   assert.equal(unknown.statusCode, 401);
 
@@ -191,38 +248,176 @@ test("register rejects duplicates and invalid fields", async (t) => {
   const duplicateUsername = await harness.app.inject({
     method: "POST",
     url: "/api/account/register",
-    payload: { username: "ALICE", email: "other@example.com", password: PASSWORD },
+    payload: {
+      username: "ALICE",
+      email: "other1@example.com",
+      password: PASSWORD,
+      code: await requestCode(harness.app, "other1@example.com"),
+    },
   });
   assert.equal(duplicateUsername.statusCode, 409);
   assert.equal((duplicateUsername.json() as { error: string }).error, "account_exists");
 
   const duplicateEmail = await harness.app.inject({
     method: "POST",
-    url: "/api/account/register",
-    payload: { username: "bob", email: "ALICE@example.com", password: PASSWORD },
+    url: "/api/account/register/code",
+    payload: { email: "ALICE@example.com" },
   });
   assert.equal(duplicateEmail.statusCode, 409);
 
   const invalidUsername = await harness.app.inject({
     method: "POST",
     url: "/api/account/register",
-    payload: { username: "ab", email: "bob@example.com", password: PASSWORD },
+    payload: {
+      username: "a",
+      email: "bob1@example.com",
+      password: PASSWORD,
+      code: await requestCode(harness.app, "bob1@example.com"),
+    },
   });
   assert.equal(invalidUsername.statusCode, 400);
 
   const invalidEmail = await harness.app.inject({
     method: "POST",
-    url: "/api/account/register",
-    payload: { username: "bob", email: "not-an-email", password: PASSWORD },
+    url: "/api/account/register/code",
+    payload: { email: "not-an-email" },
   });
   assert.equal(invalidEmail.statusCode, 400);
 
   const shortPassword = await harness.app.inject({
     method: "POST",
     url: "/api/account/register",
-    payload: { username: "bob", email: "bob@example.com", password: "short" },
+    payload: {
+      username: "bob",
+      email: "bob2@example.com",
+      password: "short",
+      code: await requestCode(harness.app, "bob2@example.com"),
+    },
   });
   assert.equal(shortPassword.statusCode, 400);
+});
+
+test("chinese usernames are supported and normalized with NFKC", async (t) => {
+  const harness = await createHarness();
+  t.after(() => harness.close());
+
+  const zhangsan = await register(harness.app, "张三", "zhangsan@example.com");
+  assert.equal(zhangsan.user.username, "张三");
+
+  const login = await harness.app.inject({
+    method: "POST",
+    url: "/api/account/login",
+    payload: { email: "zhangsan@example.com", password: PASSWORD },
+  });
+  assert.equal(login.statusCode, 200, login.body);
+  assert.equal((login.json() as RegisterBody).user.username, "张三");
+
+  const duplicateChinese = await harness.app.inject({
+    method: "POST",
+    url: "/api/account/register",
+    payload: {
+      username: " 张三 ",
+      email: "zhangsan2@example.com",
+      password: PASSWORD,
+      code: await requestCode(harness.app, "zhangsan2@example.com"),
+    },
+  });
+  assert.equal(duplicateChinese.statusCode, 409);
+
+  await register(harness.app, "Alice", "alice@example.com");
+  const fullWidth = await harness.app.inject({
+    method: "POST",
+    url: "/api/account/register",
+    payload: {
+      username: "ＡＬＩＣＥ",
+      email: "alice2@example.com",
+      password: PASSWORD,
+      code: await requestCode(harness.app, "alice2@example.com"),
+    },
+  });
+  assert.equal(fullWidth.statusCode, 409);
+  assert.equal((fullWidth.json() as { error: string }).error, "account_exists");
+});
+
+test("changing the account email requires a verified mainstream address", async (t) => {
+  const harness = await createHarness();
+  t.after(() => harness.close());
+
+  const alice = await register(harness.app, "Alice", "alice@example.com");
+  await register(harness.app, "bob", "bob@example.com");
+  const auth = { authorization: `Bearer ${alice.token}` };
+
+  const sameEmail = await harness.app.inject({
+    method: "PATCH",
+    url: "/api/account/me",
+    headers: auth,
+    payload: { email: "alice@example.com" },
+  });
+  assert.equal(sameEmail.statusCode, 200, sameEmail.body);
+
+  const unsupported = await harness.app.inject({
+    method: "POST",
+    url: "/api/account/email-change/code",
+    headers: auth,
+    payload: { email: "alice@example.org" },
+  });
+  assert.equal(unsupported.statusCode, 400);
+  assert.equal((unsupported.json() as { error: string }).error, "email_not_allowed");
+
+  const taken = await harness.app.inject({
+    method: "POST",
+    url: "/api/account/email-change/code",
+    headers: auth,
+    payload: { email: "bob@example.com" },
+  });
+  assert.equal(taken.statusCode, 409);
+  assert.equal((taken.json() as { error: string }).error, "account_exists");
+
+  const codeResponse = await harness.app.inject({
+    method: "POST",
+    url: "/api/account/email-change/code",
+    headers: auth,
+    payload: { email: "alice2@example.com" },
+  });
+  assert.equal(codeResponse.statusCode, 200, codeResponse.body);
+  const code = fakeMail.lastCode("alice2@example.com");
+  const wrong = code === "000000" ? "000001" : "000000";
+
+  const missingCode = await harness.app.inject({
+    method: "PATCH",
+    url: "/api/account/me",
+    headers: auth,
+    payload: { email: "alice2@example.com" },
+  });
+  assert.equal(missingCode.statusCode, 400);
+
+  const wrongCode = await harness.app.inject({
+    method: "PATCH",
+    url: "/api/account/me",
+    headers: auth,
+    payload: { email: "alice2@example.com", code: wrong },
+  });
+  assert.equal(wrongCode.statusCode, 400);
+  assert.equal((wrongCode.json() as { error: string }).error, "invalid_code");
+
+  const updated = await harness.app.inject({
+    method: "PATCH",
+    url: "/api/account/me",
+    headers: auth,
+    payload: { email: "alice2@example.com", code },
+  });
+  assert.equal(updated.statusCode, 200, updated.body);
+  assert.equal(
+    updated.json<{ user: { email: string } }>().user.email,
+    "alice2@example.com",
+  );
+
+  const relogin = await harness.app.inject({
+    method: "POST",
+    url: "/api/account/login",
+    payload: { email: "alice2@example.com", password: PASSWORD },
+  });
+  assert.equal(relogin.statusCode, 200, relogin.body);
 });
 
 test("ADMIN_EMAILS grants the admin role on registration", async (t) => {
@@ -261,7 +456,7 @@ test("account profile and password can be updated", async (t) => {
   const secondLogin = await harness.app.inject({
     method: "POST",
     url: "/api/account/login",
-    payload: { identifier: "alice", password: PASSWORD },
+    payload: { email: "alice@example.com", password: PASSWORD },
   });
   assert.equal(secondLogin.statusCode, 200);
   const secondToken = (secondLogin.json() as RegisterBody).token;
@@ -270,7 +465,15 @@ test("account profile and password can be updated", async (t) => {
     method: "PATCH",
     url: "/api/account/me",
     headers: { authorization: `Bearer ${registered.token}` },
-    payload: { username: "alice_new", email: "alice_new@example.com" },
+    payload: {
+      username: "alice_new",
+      email: "alice_new@example.com",
+      code: await requestEmailChangeCode(
+        harness.app,
+        registered.token,
+        "alice_new@example.com",
+      ),
+    },
   });
   assert.equal(profile.statusCode, 200, profile.body);
   assert.equal((profile.json() as RegisterBody).user.username, "alice_new");
@@ -278,8 +481,8 @@ test("account profile and password can be updated", async (t) => {
 
   await register(harness.app, "bob", "bob@example.com");
   const duplicate = await harness.app.inject({
-    method: "PATCH",
-    url: "/api/account/me",
+    method: "POST",
+    url: "/api/account/email-change/code",
     headers: { authorization: `Bearer ${registered.token}` },
     payload: { email: "BOB@example.com" },
   });
@@ -323,14 +526,14 @@ test("account profile and password can be updated", async (t) => {
   const oldPassword = await harness.app.inject({
     method: "POST",
     url: "/api/account/login",
-    payload: { identifier: "alice_new", password: PASSWORD },
+    payload: { email: "alice_new@example.com", password: PASSWORD },
   });
   assert.equal(oldPassword.statusCode, 401);
 
   const newPassword = await harness.app.inject({
     method: "POST",
     url: "/api/account/login",
-    payload: { identifier: "alice_new", password: "newpassword123" },
+    payload: { email: "alice_new@example.com", password: "newpassword123" },
   });
   assert.equal(newPassword.statusCode, 200);
 });
@@ -376,7 +579,7 @@ test("superadmin lists users and assigns roles", async (t) => {
     method: "PATCH",
     url: `/api/superadmin/users/${alice.user.id}/role`,
     headers: { authorization: `Bearer ${root.token}` },
-    payload: { role: "superadmin" },
+    payload: { role: "owner" },
   });
   assert.equal(invalid.statusCode, 400);
   assert.equal((invalid.json() as { error: string }).error, "invalid_role");
@@ -403,6 +606,31 @@ test("superadmin lists users and assigns roles", async (t) => {
     headers: { authorization: `Bearer ${alice.token}` },
   });
   assert.equal(notSuper.statusCode, 403);
+
+  const promotedToSuper = await harness.app.inject({
+    method: "PATCH",
+    url: `/api/superadmin/users/${alice.user.id}/role`,
+    headers: { authorization: `Bearer ${root.token}` },
+    payload: { role: "superadmin" },
+  });
+  assert.equal(promotedToSuper.statusCode, 200, promotedToSuper.body);
+  assert.equal((promotedToSuper.json() as RegisterBody).user.role, "superadmin");
+
+  const superList = await harness.app.inject({
+    method: "GET",
+    url: "/api/superadmin/users",
+    headers: { authorization: `Bearer ${alice.token}` },
+  });
+  assert.equal(superList.statusCode, 200, superList.body);
+
+  const demoted = await harness.app.inject({
+    method: "PATCH",
+    url: `/api/superadmin/users/${alice.user.id}/role`,
+    headers: { authorization: `Bearer ${root.token}` },
+    payload: { role: "user" },
+  });
+  assert.equal(demoted.statusCode, 200, demoted.body);
+  assert.equal((demoted.json() as RegisterBody).user.role, "user");
 });
 
 test("maintenance mode blocks clients and ordinary users but not admins", async (t) => {
@@ -446,7 +674,7 @@ test("maintenance mode blocks clients and ordinary users but not admins", async 
   const stillLogsIn = await harness.app.inject({
     method: "POST",
     url: "/api/account/login",
-    payload: { identifier: "alice", password: PASSWORD },
+    payload: { email: "alice@example.com", password: PASSWORD },
   });
   assert.equal(stillLogsIn.statusCode, 200);
 

@@ -94,6 +94,7 @@ export class CloudService {
       page?: number;
       perPage?: number;
       refresh?: boolean;
+      siteUrl?: string;
     },
     access: CloudAccess,
   ): Promise<CloudListResult> {
@@ -104,7 +105,7 @@ export class CloudService {
 
     const [listing, siteUrl] = await Promise.all([
       this.openlist.listDirectory(full, { page, perPage, refresh: params.refresh ?? false }),
-      this.openlist.getSiteUrl(),
+      this.resolveSiteUrl(params.siteUrl),
     ]);
 
     return {
@@ -118,12 +119,15 @@ export class CloudService {
     };
   }
 
-  async info(params: { path?: string }, access: CloudAccess): Promise<{ file: CloudEntry }> {
+  async info(
+    params: { path?: string; siteUrl?: string },
+    access: CloudAccess,
+  ): Promise<{ file: CloudEntry }> {
     const full = this.resolve(params.path);
     this.checkAccess(full, access);
     const [info, siteUrl] = await Promise.all([
       this.openlist.getInfo(full),
-      this.openlist.getSiteUrl(),
+      this.resolveSiteUrl(params.siteUrl),
     ]);
     return { file: this.toEntryAt(full, info, siteUrl) };
   }
@@ -360,6 +364,10 @@ export class CloudService {
       merge: optionalBoolean(input.merge, "merge", false),
       taskTimeoutMs: this.taskTimeoutMs,
     };
+  }
+
+  private resolveSiteUrl(siteUrl?: string): Promise<string> {
+    return siteUrl ? Promise.resolve(siteUrl) : this.openlist.getSiteUrl();
   }
 
   private checkAccess(fullPath: string, access: CloudAccess): void {

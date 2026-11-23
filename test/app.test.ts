@@ -7,6 +7,7 @@ import path from "node:path";
 import test from "node:test";
 import { buildApp } from "../src/app.js";
 import { AccountService } from "../src/accounts.js";
+import { ChartService } from "../src/charts.js";
 import { CloudService } from "../src/cloud.js";
 import type { Config } from "../src/config.js";
 import { openDatabase } from "../src/database.js";
@@ -15,6 +16,9 @@ import { MailService } from "../src/mails.js";
 import type { OpenListFileObject } from "../src/openlist.js";
 import { ServiceStateStore } from "../src/service-state.js";
 import { Sha256Service } from "../src/sha256.js";
+import { ALLOWED_EMAIL_DOMAINS } from "../src/validation.js";
+import { VerificationService } from "../src/verification.js";
+import { fakeMail } from "./fake-mail.js";
 import { FakeOpenList } from "./fake-openlist.js";
 
 const API_KEY = "test-key-0123456789abcdef0123456789abcdef";
@@ -24,6 +28,7 @@ const HELLO_SHA256 = "b94d27b9934d3e08a52e52d7da7dabfac484efe37a5380ee9088f7ace2
 interface HarnessOptions {
   files?: OpenListFileObject[];
   siteUrl?: string;
+  publicUrl?: string;
 }
 
 async function createHarness(options: HarnessOptions = {}) {
@@ -41,6 +46,7 @@ async function createHarness(options: HarnessOptions = {}) {
       basePath: "/",
       localRoot,
       timeoutMs: 5000,
+      publicUrl: options.publicUrl,
     },
     accounts: {
       dbPath: path.join(directory, "data", "accounts.db"),
@@ -71,10 +77,24 @@ async function createHarness(options: HarnessOptions = {}) {
     adminEmails: config.accounts.adminEmails,
     superAdminEmails: config.accounts.superAdminEmails,
     tokenTtlDays: config.accounts.tokenTtlDays,
+    allowedEmailDomains: new Set([...ALLOWED_EMAIL_DOMAINS, "example.com"]),
+  });
+  const verification = new VerificationService({
+    db,
+    mail: fakeMail,
+    emailExists: (email) => accounts.emailExists(email),
+    allowedDomains: new Set([...ALLOWED_EMAIL_DOMAINS, "example.com"]),
   });
   const mails = new MailService({ db });
   const cloud = new CloudService({
     openlist,
+    basePath: config.openlist.basePath,
+    uploadMaxBytes: config.cloud.uploadMaxBytes,
+    taskTimeoutMs: config.cloud.taskTimeoutMs,
+  });
+  const charts = new ChartService({
+    openlist,
+    localRoot,
     basePath: config.openlist.basePath,
     uploadMaxBytes: config.cloud.uploadMaxBytes,
     taskTimeoutMs: config.cloud.taskTimeoutMs,
@@ -85,8 +105,10 @@ async function createHarness(options: HarnessOptions = {}) {
     openlist,
     sha256,
     accounts,
+    verification,
     mails,
     cloud,
+    charts,
     serviceState,
   });
 
@@ -126,42 +148,74 @@ test("health is public and API endpoints require the key", async (t) => {
   assert.equal(wrong.statusCode, 401);
 });
 
-test("all API endpoints require the key except login", async (t) => {
+test("account auth endpoints are public; other API endpoints require the key", async (t) => {
   const harness = await createHarness();
   t.after(() => harness.close());
 
-  const registerWithoutKey = await harness.app.inject({
+  const missingCode = await harness.app.inject({
     method: "POST",
     url: "/api/account/register",
     payload: { username: "alice", email: "alice@example.com", password: PASSWORD },
   });
-  assert.equal(registerWithoutKey.statusCode, 401);
-  assert.equal((registerWithoutKey.json() as { error: string }).error, "unauthorized");
+  assert.equal(missingCode.statusCode, 400);
+  assert.equal((missingCode.json() as { error: string }).error, "invalid_code");
 
   const loginWithoutKey = await harness.app.inject({
     method: "POST",
     url: "/api/account/login",
-    payload: { identifier: "nobody", password: PASSWORD },
+    payload: { email: "nobody@example.com", password: PASSWORD },
   });
   assert.equal(loginWithoutKey.statusCode, 401);
   assert.equal((loginWithoutKey.json() as { error: string }).error, "invalid_credentials");
 
+  const codeResponse = await harness.app.inject({
+    method: "POST",
+    url: "/api/account/register/code",
+    payload: { email: "alice@example.com" },
+  });
+  assert.equal(codeResponse.statusCode, 200, codeResponse.body);
+
   const registered = await harness.app.inject({
     method: "POST",
     url: "/api/account/register",
-    headers: { "x-api-key": API_KEY },
-    payload: { username: "alice", email: "alice@example.com", password: PASSWORD },
+    payload: {
+      username: "alice",
+      email: "alice@example.com",
+      password: PASSWORD,
+      code: fakeMail.lastCode("alice@example.com"),
+    },
   });
   assert.equal(registered.statusCode, 201, registered.body);
   const token = (registered.json() as { token: string }).token;
+
+  const resetCode = await harness.app.inject({
+    method: "POST",
+    url: "/api/account/password-reset/code",
+    payload: { email: "alice@example.com" },
+  });
+  assert.equal(resetCode.statusCode, 200, resetCode.body);
 
   const meWithoutKey = await harness.app.inject({
     method: "GET",
     url: "/api/account/me",
     headers: { authorization: `Bearer ${token}` },
   });
-  assert.equal(meWithoutKey.statusCode, 401);
-  assert.equal((meWithoutKey.json() as { error: string }).error, "unauthorized");
+  assert.equal(meWithoutKey.statusCode, 200, meWithoutKey.body);
+
+  const profileWithoutKey = await harness.app.inject({
+    method: "PATCH",
+    url: "/api/account/me",
+    headers: { authorization: `Bearer ${token}` },
+    payload: { username: "alice" },
+  });
+  assert.equal(profileWithoutKey.statusCode, 200, profileWithoutKey.body);
+
+  const mailsWithoutKey = await harness.app.inject({
+    method: "GET",
+    url: "/api/mails",
+    headers: { authorization: `Bearer ${token}` },
+  });
+  assert.equal(mailsWithoutKey.statusCode, 401);
 
   const meWithKey = await harness.app.inject({
     method: "GET",
@@ -169,6 +223,24 @@ test("all API endpoints require the key except login", async (t) => {
     headers: { authorization: `Bearer ${token}`, "x-api-key": API_KEY },
   });
   assert.equal(meWithKey.statusCode, 200);
+
+  const reset = await harness.app.inject({
+    method: "POST",
+    url: "/api/account/password-reset",
+    payload: {
+      email: "alice@example.com",
+      code: fakeMail.lastCode("alice@example.com"),
+      newPassword: "newpassword123",
+    },
+  });
+  assert.equal(reset.statusCode, 200, reset.body);
+
+  const relogin = await harness.app.inject({
+    method: "POST",
+    url: "/api/account/login",
+    payload: { email: "alice@example.com", password: "newpassword123" },
+  });
+  assert.equal(relogin.statusCode, 200, relogin.body);
 });
 
 test("download returns sorted OpenList direct links with signature", async (t) => {
@@ -195,7 +267,11 @@ test("download returns sorted OpenList direct links with signature", async (t) =
   const response = await harness.app.inject({
     method: "GET",
     url: "/api/download?module=sympathy",
-    headers: { "x-api-key": API_KEY },
+    headers: {
+      "x-api-key": API_KEY,
+      host: "api.example.com",
+      "x-forwarded-proto": "https",
+    },
   });
 
   assert.equal(response.statusCode, 200);
@@ -211,13 +287,38 @@ test("download returns sorted OpenList direct links with signature", async (t) =
   assert.equal(body.files[0]?.path, "SongPackages/Sympathy/a b#1.zip");
   assert.equal(
     body.files[0]?.url,
-    "https://pan.example.com/d/SongPackages/Sympathy/a%20b%231.zip",
+    "https://api.example.com/d/SongPackages/Sympathy/a%20b%231.zip",
   );
   assert.equal(
     body.files[1]?.url,
-    "https://pan.example.com/d/SongPackages/Sympathy/b.zip?sign=sig%2B%2F%3D",
+    "https://api.example.com/d/SongPackages/Sympathy/b.zip?sign=sig%2B%2F%3D",
   );
   assert.equal(harness.openlist.lastPath, "/SongPackages/Sympathy");
+});
+
+test("OPENLIST_PUBLIC_URL overrides the request origin in download links", async (t) => {
+  const harness = await createHarness({
+    files: [{ name: "a.zip", size: 1, is_dir: false }],
+    publicUrl: "https://pan.example.com",
+  });
+  t.after(() => harness.close());
+
+  const response = await harness.app.inject({
+    method: "GET",
+    url: "/api/download?module=sympathy",
+    headers: {
+      "x-api-key": API_KEY,
+      host: "api.example.com",
+      "x-forwarded-proto": "https",
+    },
+  });
+
+  assert.equal(response.statusCode, 200);
+  const body = response.json() as { files: Array<{ url: string }> };
+  assert.equal(
+    body.files[0]?.url,
+    "https://pan.example.com/d/SongPackages/Sympathy/a.zip",
+  );
 });
 
 test("download accepts Authorization: Bearer", async (t) => {

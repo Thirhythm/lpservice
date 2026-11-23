@@ -3,6 +3,8 @@ import { type AccountService, type AccountUser, type AccountRole } from "./accou
 import { parseBearerToken } from "./auth.js";
 import { hasRoleAtLeast } from "./roles.js";
 import type { ServiceStateStore } from "./service-state.js";
+import { normalizeEmail } from "./validation.js";
+import type { VerificationService } from "./verification.js";
 
 declare module "fastify" {
   interface FastifyRequest {
@@ -16,13 +18,39 @@ const CONFIG_BODY_LIMIT = 2 * 1024 * 1024;
 export function registerAccountRoutes(
   app: FastifyInstance,
   accounts: AccountService,
+  verification: VerificationService,
   serviceState: ServiceStateStore,
 ): void {
   const guard = createAccountGuard(accounts, serviceState);
 
+  app.post("/api/account/register/code", async (request, reply) => {
+    reply.header("Cache-Control", "no-store");
+    return verification.requestRegistrationCode(request.body);
+  });
+
   app.post("/api/account/register", async (request, reply) => {
     reply.header("Cache-Control", "no-store");
-    return reply.code(201).send(await accounts.register(request.body));
+    const input = asObject(request.body);
+    const email = typeof input.email === "string" ? input.email : "";
+    verification.assertCode("register", email, input.code);
+    const session = await accounts.register(request.body);
+    verification.clear("register", email);
+    return reply.code(201).send(session);
+  });
+
+  app.post("/api/account/password-reset/code", async (request, reply) => {
+    reply.header("Cache-Control", "no-store");
+    return verification.requestPasswordResetCode(request.body);
+  });
+
+  app.post("/api/account/password-reset", async (request, reply) => {
+    reply.header("Cache-Control", "no-store");
+    const input = asObject(request.body);
+    const email = typeof input.email === "string" ? input.email : "";
+    verification.assertCode("reset", email, input.code);
+    await accounts.resetPassword(email, input.newPassword);
+    verification.clear("reset", email);
+    return { ok: true };
   });
 
   app.post("/api/account/login", async (request, reply) => {
@@ -41,11 +69,28 @@ export function registerAccountRoutes(
     return { user: request.account };
   });
 
+  app.post("/api/account/email-change/code", { preHandler: guard }, async (request, reply) => {
+    reply.header("Cache-Control", "no-store");
+    return verification.requestEmailChangeCode(request.body);
+  });
+
   app.patch("/api/account/me", { preHandler: guard }, async (request, reply) => {
     reply.header("Cache-Control", "no-store");
-    return {
-      user: accounts.updateProfile((request.account as AccountUser).id, request.body),
-    };
+    const account = request.account as AccountUser;
+    const input = asObject(request.body);
+    const nextEmail = typeof input.email === "string" ? input.email : undefined;
+    const changesEmail =
+      nextEmail !== undefined && normalizeEmail(nextEmail) !== normalizeEmail(account.email);
+
+    if (changesEmail) {
+      verification.assertCode("email-change", nextEmail, input.code);
+    }
+
+    const user = accounts.updateProfile(account.id, request.body);
+    if (changesEmail) {
+      verification.clear("email-change", nextEmail);
+    }
+    return { user };
   });
 
   app.put("/api/account/password", { preHandler: guard }, async (request, reply) => {
@@ -71,6 +116,11 @@ export function registerAccountRoutes(
       return accounts.saveConfig((request.account as AccountUser).id, request.body);
     },
   );
+}
+
+function asObject(value: unknown): Record<string, unknown> {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return {};
+  return value as Record<string, unknown>;
 }
 
 export function requireRole(minimum: AccountRole) {

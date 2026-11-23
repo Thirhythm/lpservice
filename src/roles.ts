@@ -1,6 +1,6 @@
 export type AccountRole = "superadmin" | "admin" | "reviewer" | "user";
 
-export const ASSIGNABLE_ROLES = ["user", "reviewer", "admin"] as const;
+export const ASSIGNABLE_ROLES = ["user", "reviewer", "admin", "superadmin"] as const;
 
 export type AssignableRole = (typeof ASSIGNABLE_ROLES)[number];
 
@@ -12,7 +12,12 @@ const ROLE_RANK: Record<AccountRole, number> = {
 };
 
 export function isAssignableRole(value: unknown): value is AssignableRole {
-  return value === "user" || value === "reviewer" || value === "admin";
+  return (
+    value === "user" ||
+    value === "reviewer" ||
+    value === "admin" ||
+    value === "superadmin"
+  );
 }
 
 export function isAccountRole(value: unknown): value is AccountRole {

@@ -6,6 +6,7 @@ import path from "node:path";
 import test from "node:test";
 import { AccountService } from "../src/accounts.js";
 import { buildApp } from "../src/app.js";
+import { ChartService } from "../src/charts.js";
 import { CloudService } from "../src/cloud.js";
 import type { Config } from "../src/config.js";
 import { openDatabase } from "../src/database.js";
@@ -13,6 +14,9 @@ import { HashCache } from "../src/hash.js";
 import { MailService } from "../src/mails.js";
 import { ServiceStateStore } from "../src/service-state.js";
 import { Sha256Service } from "../src/sha256.js";
+import { ALLOWED_EMAIL_DOMAINS } from "../src/validation.js";
+import { VerificationService } from "../src/verification.js";
+import { fakeMail } from "./fake-mail.js";
 import { FakeOpenList } from "./fake-openlist.js";
 import { installDefaultApiKey } from "./test-api-key.js";
 
@@ -63,6 +67,14 @@ async function createHarness(options: HarnessOptions = {}) {
     adminEmails: config.accounts.adminEmails,
     superAdminEmails: config.accounts.superAdminEmails,
     tokenTtlDays: config.accounts.tokenTtlDays,
+    allowedEmailDomains: new Set([...ALLOWED_EMAIL_DOMAINS, "example.com"]),
+    now: options.now,
+  });
+  const verification = new VerificationService({
+    db,
+    mail: fakeMail,
+    emailExists: (email) => accounts.emailExists(email),
+    allowedDomains: new Set([...ALLOWED_EMAIL_DOMAINS, "example.com"]),
     now: options.now,
   });
   const mails = new MailService({ db, now: options.now });
@@ -73,14 +85,23 @@ async function createHarness(options: HarnessOptions = {}) {
     uploadMaxBytes: config.cloud.uploadMaxBytes,
     taskTimeoutMs: config.cloud.taskTimeoutMs,
   });
+  const charts = new ChartService({
+    openlist,
+    localRoot: config.openlist.localRoot,
+    basePath: config.openlist.basePath,
+    uploadMaxBytes: config.cloud.uploadMaxBytes,
+    taskTimeoutMs: config.cloud.taskTimeoutMs,
+  });
   const serviceState = new ServiceStateStore({ db });
   const app = await buildApp({
     config,
     openlist,
     sha256,
     accounts,
+    verification,
     mails,
     cloud,
+    charts,
     serviceState,
   });
   installDefaultApiKey(app, API_KEY);
@@ -120,10 +141,17 @@ async function register(
   username: string,
   email: string,
 ): Promise<SessionBody> {
+  const codeResponse = await harness.app.inject({
+    method: "POST",
+    url: "/api/account/register/code",
+    payload: { email },
+  });
+  assert.equal(codeResponse.statusCode, 200, codeResponse.body);
+
   const response = await harness.app.inject({
     method: "POST",
     url: "/api/account/register",
-    payload: { username, email, password: PASSWORD },
+    payload: { username, email, password: PASSWORD, code: fakeMail.lastCode(email) },
   });
   assert.equal(response.statusCode, 201, response.body);
   return response.json() as SessionBody;

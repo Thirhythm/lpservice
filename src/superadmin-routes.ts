@@ -1,6 +1,6 @@
 import type { FastifyInstance } from "fastify";
 import { createAccountGuard, requireRole } from "./account-routes.js";
-import { AccountError, type AccountService } from "./accounts.js";
+import { AccountError, type AccountService, type AccountUser } from "./accounts.js";
 import {
   isServiceMode,
   type ServiceStateStore,
@@ -25,8 +25,9 @@ export function registerSuperAdminRoutes(
     { preHandler: superAdminGuard },
     async (request, reply) => {
       reply.header("Cache-Control", "no-store");
+      const actor = request.account as AccountUser;
       const userId = (request.params as { id: string }).id;
-      return { user: accounts.setRole(userId, request.body) };
+      return { user: accounts.setRole(userId, request.body, actor.id) };
     },
   );
 

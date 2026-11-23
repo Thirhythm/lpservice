@@ -9,13 +9,13 @@ import {
   formatDate,
   initials,
   loadingBlock,
+  openDialog,
   roleClass,
   roleLabel,
-  statusLabel,
   toast,
 } from "../ui.js";
 
-const ROLE_OPTIONS = ["user", "reviewer", "admin"];
+const ROLE_OPTIONS = ["user", "reviewer", "admin", "superadmin"];
 const PER_PAGE = 20;
 
 export async function renderUsers(root, ctx) {
@@ -141,42 +141,107 @@ export async function renderUsers(root, ctx) {
     }
   }
 
-  async function changeStatus(checkbox, row) {
-    const nextStatus = checkbox.checked ? "active" : "disabled";
-    const previousStatus = row.status;
-    if (nextStatus === previousStatus) return;
+  async function banUser(button, row) {
+    const choice = await promptBanDuration(row);
+    if (!choice) return;
 
-    const confirmed = await confirmDialog({
-      title: nextStatus === "disabled" ? "禁用账户" : "启用账户",
-      message:
-        nextStatus === "disabled"
-          ? `确定禁用 ${row.username} 吗？该账户会立即退出登录，且无法再次登录，直到被重新启用。`
-          : `确定重新启用 ${row.username} 吗？`,
-      confirmLabel: nextStatus === "disabled" ? "禁用账户" : "启用账户",
-      danger: nextStatus === "disabled",
-    });
-    if (!confirmed) {
-      checkbox.checked = previousStatus === "active";
-      return;
-    }
-
-    checkbox.disabled = true;
+    button.disabled = true;
     try {
-      await api.patch(
-        `/api/admin/users/${encodeURIComponent(row.id)}/status`,
-        { status: nextStatus },
-      );
+      await api.patch(`/api/admin/users/${encodeURIComponent(row.id)}/ban`, {
+        durationDays: choice.days,
+      });
       toast(
-        `${row.username} 已${nextStatus === "disabled" ? "禁用" : "启用"}。`,
+        choice.days === null
+          ? `已永久封禁 ${row.username}。`
+          : `已封禁 ${row.username} ${choice.days} 天。`,
         "success",
       );
       await load(false);
     } catch (error) {
-      checkbox.checked = previousStatus === "active";
-      toast(error.message || "账户状态更新失败。", "error");
+      toast(error.message || "封禁失败。", "error");
     } finally {
-      checkbox.disabled = false;
+      button.disabled = false;
     }
+  }
+
+  async function unbanUser(button, row) {
+    const confirmed = await confirmDialog({
+      title: "解除封禁",
+      message: `确定解除 ${row.username} 的封禁吗？解除后该账户可立即登录。`,
+      confirmLabel: "解除封禁",
+    });
+    if (!confirmed) return;
+
+    button.disabled = true;
+    try {
+      await api.patch(`/api/admin/users/${encodeURIComponent(row.id)}/unban`);
+      toast(`已解除 ${row.username} 的封禁。`, "success");
+      await load(false);
+    } catch (error) {
+      toast(error.message || "解除封禁失败。", "error");
+    } finally {
+      button.disabled = false;
+    }
+  }
+
+  function openEditUser(row) {
+    openDialog({
+      title: "更改用户信息",
+      body: `
+        <form id="user-edit-form" class="form-stack">
+          <label class="text-field">
+            <span class="text-field-label">用户名</span>
+            <input id="user-edit-username" type="text" maxlength="32" autofocus value="${escapeHtml(
+              row.username,
+            )}" />
+          </label>
+          <label class="text-field">
+            <span class="text-field-label">邮箱</span>
+            <input id="user-edit-email" type="email" maxlength="254" value="${escapeHtml(
+              row.email,
+            )}" />
+          </label>
+          <label class="text-field">
+            <span class="text-field-label">新密码</span>
+            <input id="user-edit-password" type="password" maxlength="256" autocomplete="new-password" placeholder="留空则不修改" />
+          </label>
+          <p class="form-hint">修改密码后，该用户的登录会话将全部失效。</p>
+        </form>
+      `,
+      actions: [
+        { label: "取消" },
+        {
+          label: "保存",
+          variant: "filled",
+          onClick: async (dialogElement) => {
+            const username = dialogElement.querySelector("#user-edit-username").value.trim();
+            const email = dialogElement.querySelector("#user-edit-email").value.trim();
+            const password = dialogElement.querySelector("#user-edit-password").value;
+
+            if (!username || !email) {
+              toast("用户名和邮箱不能为空。", "error");
+              return false;
+            }
+
+            const payload = {};
+            if (username !== row.username) payload.username = username;
+            if (email !== row.email) payload.email = email;
+            if (password) payload.password = password;
+            if (Object.keys(payload).length === 0) {
+              toast("没有需要保存的更改。", "error");
+              return false;
+            }
+
+            await api.patch(
+              `/api/admin/users/${encodeURIComponent(row.id)}/profile`,
+              payload,
+            );
+            toast(`已更新 ${username} 的账户信息。`, "success");
+            await load(false);
+          },
+        },
+      ],
+    });
   }
 
   async function deleteUser(button, row) {
@@ -208,8 +273,6 @@ export async function renderUsers(root, ctx) {
     if (!row) return;
     if (target.matches("select[data-action='role']")) {
       changeRole(target, row);
-    } else if (target.matches("input[data-action='status']")) {
-      changeStatus(target, row);
     }
   });
 
@@ -226,8 +289,14 @@ export async function renderUsers(root, ctx) {
     }
     const row = findRow(target.dataset.id);
     if (!row) return;
-    if (target.dataset.action === "delete") {
-      event.preventDefault();
+    event.preventDefault();
+    if (target.dataset.action === "ban") {
+      banUser(target, row);
+    } else if (target.dataset.action === "unban") {
+      unbanUser(target, row);
+    } else if (target.dataset.action === "edit") {
+      openEditUser(row);
+    } else if (target.dataset.action === "delete") {
       deleteUser(target, row);
     }
   });
@@ -294,25 +363,13 @@ function renderTable(data, actor) {
         `
         : `<span class="chip ${roleClass(row.role)}">${escapeHtml(roleLabel(row.role))}</span>`;
 
+      const banned = row.status === "disabled";
       const statusCell = `
         <div class="toolbar" style="flex-wrap:nowrap;gap:8px">
-          <span class="chip ${row.status === "disabled" ? "error" : "success"}">${escapeHtml(
-            statusLabel(row.status),
-          )}</span>
-          ${
-            manageable
-              ? `<label class="switch" title="${
-                  row.status === "active" ? "禁用账户" : "启用账户"
-                }">
-                  <input type="checkbox" data-action="status" data-id="${escapeHtml(
-                    row.id,
-                  )}" ${row.status === "active" ? "checked" : ""} aria-label="切换 ${escapeHtml(
-                    row.username,
-                  )} 的启用状态" />
-                  <span class="switch-track"></span>
-                </label>`
-              : ""
-          }
+          <span class="chip ${banned ? "error" : "success"}" title="${escapeHtml(
+            banned ? banTitle(row) : "账户正常",
+          )}">${banned ? "已封禁" : "正常"}</span>
+          ${banned ? `<span class="field-note">${escapeHtml(banSummary(row))}</span>` : ""}
         </div>
       `;
 
@@ -334,11 +391,25 @@ function renderTable(data, actor) {
             <div class="action-group">
               ${
                 manageable
-                  ? `<button class="icon-button small danger" type="button" data-action="delete" data-id="${escapeHtml(
+                  ? `
+                    <button class="icon-button small" type="button" data-action="${
+                      banned ? "unban" : "ban"
+                    }" data-id="${escapeHtml(row.id)}" title="${
+                      banned ? "解除封禁" : "封禁账户"
+                    }" aria-label="${banned ? "解除封禁" : "封禁"} ${escapeHtml(
+                      row.username,
+                    )}">${icon(banned ? "lock_open" : "block", "small")}</button>
+                    <button class="icon-button small" type="button" data-action="edit" data-id="${escapeHtml(
+                      row.id,
+                    )}" title="更改用户信息" aria-label="更改 ${escapeHtml(
+                      row.username,
+                    )} 的账户信息">${icon("edit", "small")}</button>
+                    <button class="icon-button small danger" type="button" data-action="delete" data-id="${escapeHtml(
                       row.id,
                     )}" title="删除账户" aria-label="删除 ${escapeHtml(
                       row.username,
-                    )}">${icon("delete", "small")}</button>`
+                    )}">${icon("delete", "small")}</button>
+                  `
                   : `<span class="chip outline">无操作权限</span>`
               }
             </div>
@@ -387,6 +458,89 @@ function renderPagination(page, totalPages) {
   `;
 }
 
+function banTitle(row) {
+  return row.bannedUntil ? `封禁至 ${formatDate(row.bannedUntil)}` : "永久封禁";
+}
+
+function banSummary(row) {
+  if (!row.bannedUntil) return "永久";
+  const remaining = Date.parse(row.bannedUntil) - Date.now();
+  if (!Number.isFinite(remaining) || remaining <= 0) return "即将解除";
+  return `剩余 ${Math.ceil(remaining / 86_400_000)} 天`;
+}
+
+function promptBanDuration(row) {
+  return new Promise((resolve) => {
+    let settled = false;
+    const dialog = openDialog({
+      title: `封禁 ${row.username}`,
+      narrow: true,
+      body: `
+        <div class="form-stack">
+          <label class="text-field">
+            <span class="text-field-label">封禁时长</span>
+            <select id="ban-duration">
+              <option value="1">1 天</option>
+              <option value="7">7 天</option>
+              <option value="30">30 天</option>
+              <option value="permanent">永久封禁</option>
+              <option value="custom">自定义天数</option>
+            </select>
+          </label>
+          <label class="text-field" id="ban-custom-field" hidden>
+            <span class="text-field-label">自定义天数</span>
+            <input id="ban-custom-days" type="number" min="1" max="36500" step="1" value="3" />
+          </label>
+          <p class="form-hint">封禁后该账户会立即退出登录；临时封禁到期后自动解除，永久封禁需手动解除。</p>
+        </div>
+      `,
+      actions: [
+        {
+          label: "取消",
+          onClick: () => {
+            settled = true;
+            resolve(null);
+          },
+        },
+        {
+          label: "封禁",
+          variant: "danger",
+          onClick: () => {
+            const select = dialog.querySelector("#ban-duration");
+            if (select.value === "permanent") {
+              settled = true;
+              resolve({ days: null });
+              return;
+            }
+            const days =
+              select.value === "custom"
+                ? Number(dialog.querySelector("#ban-custom-days").value)
+                : Number(select.value);
+            if (!Number.isSafeInteger(days) || days < 1 || days > 36500) {
+              toast("封禁天数需为 1-36500 之间的整数。", "error");
+              return false;
+            }
+            settled = true;
+            resolve({ days });
+          },
+        },
+      ],
+      onClose: () => {
+        if (!settled) resolve(null);
+      },
+    });
+
+    const select = dialog.querySelector("#ban-duration");
+    const customField = dialog.querySelector("#ban-custom-field");
+    select.addEventListener("change", () => {
+      customField.hidden = select.value !== "custom";
+      if (select.value === "custom") {
+        dialog.querySelector("#ban-custom-days").focus();
+      }
+    });
+  });
+}
+
 function canManage(actor, row) {
   if (row.id === actor.id || row.role === "superadmin") return false;
   if (actor.role === "superadmin") return true;
@@ -395,9 +549,5 @@ function canManage(actor, row) {
 }
 
 function canChangeRoleFor(actor, row) {
-  return (
-    actor.role === "superadmin" &&
-    row.id !== actor.id &&
-    row.role !== "superadmin"
-  );
+  return actor.role === "superadmin" && row.id !== actor.id;
 }

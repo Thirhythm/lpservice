@@ -8,6 +8,7 @@ import test from "node:test";
 import type { FastifyInstance } from "fastify";
 import { AccountService } from "../src/accounts.js";
 import { buildApp } from "../src/app.js";
+import { ChartService } from "../src/charts.js";
 import { CloudError, CloudService } from "../src/cloud.js";
 import type { Config } from "../src/config.js";
 import { openDatabase } from "../src/database.js";
@@ -28,6 +29,9 @@ import {
 } from "../src/openlist.js";
 import { ServiceStateStore } from "../src/service-state.js";
 import { Sha256Service } from "../src/sha256.js";
+import { ALLOWED_EMAIL_DOMAINS } from "../src/validation.js";
+import { VerificationService } from "../src/verification.js";
+import { fakeMail } from "./fake-mail.js";
 import { installDefaultApiKey } from "./test-api-key.js";
 
 const PASSWORD = "password123";
@@ -187,10 +191,24 @@ async function createHarness(options: HarnessOptions = {}) {
     adminEmails: config.accounts.adminEmails,
     superAdminEmails: config.accounts.superAdminEmails,
     tokenTtlDays: config.accounts.tokenTtlDays,
+    allowedEmailDomains: new Set([...ALLOWED_EMAIL_DOMAINS, "example.com"]),
+  });
+  const verification = new VerificationService({
+    db,
+    mail: fakeMail,
+    emailExists: (email) => accounts.emailExists(email),
+    allowedDomains: new Set([...ALLOWED_EMAIL_DOMAINS, "example.com"]),
   });
   const mails = new MailService({ db });
   const cloud = new CloudService({
     openlist,
+    basePath: BASE_PATH,
+    uploadMaxBytes: config.cloud.uploadMaxBytes,
+    taskTimeoutMs: config.cloud.taskTimeoutMs,
+  });
+  const charts = new ChartService({
+    openlist,
+    localRoot: config.openlist.localRoot,
     basePath: BASE_PATH,
     uploadMaxBytes: config.cloud.uploadMaxBytes,
     taskTimeoutMs: config.cloud.taskTimeoutMs,
@@ -201,8 +219,10 @@ async function createHarness(options: HarnessOptions = {}) {
     openlist,
     sha256,
     accounts,
+    verification,
     mails,
     cloud,
+    charts,
     serviceState,
   });
   const rawInject = installDefaultApiKey(app, API_KEY);
@@ -241,10 +261,17 @@ async function register(
   username: string,
   email: string,
 ): Promise<{ token: string; user: { id: string; role: string } }> {
+  const codeResponse = await app.inject({
+    method: "POST",
+    url: "/api/account/register/code",
+    payload: { email },
+  });
+  assert.equal(codeResponse.statusCode, 200, codeResponse.body);
+
   const response = await app.inject({
     method: "POST",
     url: "/api/account/register",
-    payload: { username, email, password: PASSWORD },
+    payload: { username, email, password: PASSWORD, code: fakeMail.lastCode(email) },
   });
   assert.equal(response.statusCode, 201, response.body);
   return response.json() as { token: string; user: { id: string; role: string } };
@@ -312,7 +339,11 @@ test("list and info map OpenList paths onto the cloud root", async (t) => {
   const listed = await harness.app.inject({
     method: "GET",
     url: "/api/admin/cloud/list?path=/music&page=2&perPage=10&refresh=true",
-    headers: auth(harness.admin.token),
+    headers: {
+      ...auth(harness.admin.token),
+      host: "api.example.com",
+      "x-forwarded-proto": "https",
+    },
   });
   assert.equal(listed.statusCode, 200, listed.body);
   assert.deepEqual(harness.openlist.lastList, {
@@ -334,7 +365,7 @@ test("list and info map OpenList paths onto the cloud root", async (t) => {
   assert.equal(body.files[0]?.path, "/music/a.zip");
   assert.equal(
     body.files[0]?.url,
-    "https://pan.example.com/d/data/music/a.zip?sign=sig%2B%2F%3D",
+    "https://api.example.com/d/data/music/a.zip?sign=sig%2B%2F%3D",
   );
   assert.equal(body.files[1]?.path, "/music/sub");
   assert.equal(body.files[1]?.url, null);

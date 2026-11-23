@@ -25,6 +25,15 @@ export interface CloudConfig {
   taskTimeoutMs: number;
 }
 
+export interface MailConfig {
+  host: string;
+  port: number;
+  secure: boolean;
+  user?: string;
+  password?: string;
+  from: string;
+}
+
 export interface Config {
   port: number;
   host: string;
@@ -32,6 +41,7 @@ export interface Config {
   openlist: OpenListConfig;
   accounts: AccountsConfig;
   cloud: CloudConfig;
+  mail?: MailConfig;
   hashCachePath: string;
   sha256Concurrency: number;
 }
@@ -62,6 +72,33 @@ function httpUrl(raw: string, name: string): string {
     throw new Error(`${name} must use http or https`);
   }
   return raw.replace(/\/+$/, "");
+}
+
+function parseBoolean(raw: string, name: string): boolean {
+  const value = raw.trim().toLowerCase();
+  if (value === "true" || value === "1") return true;
+  if (value === "false" || value === "0") return false;
+  throw new Error(`${name} must be true or false`);
+}
+
+function parseMailConfig(env: NodeJS.ProcessEnv): MailConfig | undefined {
+  const host = env.SMTP_HOST?.trim();
+  if (!host) return undefined;
+
+  const from = env.SMTP_FROM?.trim();
+  if (!from) throw new Error("SMTP_FROM is required when SMTP_HOST is set");
+
+  const port = positiveInteger(env.SMTP_PORT, 465, "SMTP_PORT");
+  const secureRaw = env.SMTP_SECURE?.trim();
+  const secure = secureRaw ? parseBoolean(secureRaw, "SMTP_SECURE") : port === 465;
+
+  const user = env.SMTP_USER?.trim() || undefined;
+  const password = env.SMTP_PASSWORD || undefined;
+  if (user && !password) {
+    throw new Error("SMTP_PASSWORD is required when SMTP_USER is set");
+  }
+
+  return { host, port, secure, user, password, from };
 }
 
 function parseEmailSet(raw: string | undefined, name: string): ReadonlySet<string> {
@@ -124,6 +161,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
         "CLOUD_TASK_TIMEOUT_MS",
       ),
     },
+    mail: parseMailConfig(env),
     hashCachePath: path.resolve(env.HASH_CACHE_PATH?.trim() || "./data/hash-cache.json"),
     sha256Concurrency: positiveInteger(env.SHA256_CONCURRENCY, 2, "SHA256_CONCURRENCY"),
   };
