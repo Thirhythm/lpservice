@@ -14,6 +14,7 @@ import { MailService } from "../src/mails.js";
 import { ServiceStateStore } from "../src/service-state.js";
 import { Sha256Service } from "../src/sha256.js";
 import { FakeOpenList } from "./fake-openlist.js";
+import { installDefaultApiKey } from "./test-api-key.js";
 
 const API_KEY = "test-key-0123456789abcdef0123456789abcdef";
 const PASSWORD = "password123";
@@ -82,6 +83,7 @@ async function createHarness(options: HarnessOptions = {}) {
     cloud,
     serviceState,
   });
+  installDefaultApiKey(app, API_KEY);
 
   return {
     app,

@@ -16,6 +16,7 @@ import { ServiceStateStore } from "../src/service-state.js";
 import { Sha256Service } from "../src/sha256.js";
 import { SystemMetricsService } from "../src/system-metrics.js";
 import { FakeOpenList } from "./fake-openlist.js";
+import { installDefaultApiKey } from "./test-api-key.js";
 
 const API_KEY = "test-key-0123456789abcdef0123456789abcdef";
 const PASSWORD = "password123";
@@ -85,9 +86,11 @@ async function createHarness() {
     serviceState,
     systemMetrics,
   });
+  const rawInject = installDefaultApiKey(app, API_KEY);
 
   return {
     app,
+    rawInject,
     async close() {
       await app.close();
       db.close();
@@ -159,6 +162,29 @@ test("dashboard assets are public and protected by a strict CSP", async (t) => {
     url: "/dashboard/%2e%2e/%2e%2e/src/index.ts",
   });
   assert.equal(traversal.statusCode, 404);
+});
+
+test("manager sessions work without the API key", async (t) => {
+  const harness = await createHarness();
+  t.after(() => harness.close());
+
+  const root = await register(harness.app, "root", "root@example.com");
+  const user = await register(harness.app, "user1", "user1@example.com");
+
+  const manager = await harness.rawInject({
+    method: "GET",
+    url: "/api/dashboard/overview",
+    headers: { authorization: `Bearer ${root.token}` },
+  });
+  assert.equal(manager.statusCode, 200, manager.body);
+
+  const ordinary = await harness.rawInject({
+    method: "GET",
+    url: "/api/dashboard/overview",
+    headers: { authorization: `Bearer ${user.token}` },
+  });
+  assert.equal(ordinary.statusCode, 401);
+  assert.equal((ordinary.json() as { error: string }).error, "unauthorized");
 });
 
 test("overview requires a manager role and only exposes system metrics to superadmin", async (t) => {

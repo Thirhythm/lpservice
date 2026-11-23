@@ -2,7 +2,7 @@ import Fastify, { type FastifyInstance } from "fastify";
 import { AccountError, type AccountService } from "./accounts.js";
 import { registerAccountRoutes } from "./account-routes.js";
 import { registerAdminUserRoutes } from "./admin-user-routes.js";
-import { createApiKeyGuard } from "./auth.js";
+import { createApiKeyGuard, createGlobalApiKeyGuard } from "./auth.js";
 import { CloudError, type CloudService } from "./cloud.js";
 import { registerCloudRoutes } from "./cloud-routes.js";
 import type { Config } from "./config.js";
@@ -51,6 +51,7 @@ export async function buildApp(dependencies: AppDependencies): Promise<FastifyIn
   });
 
   const guard = createApiKeyGuard(config.apiKey, serviceState);
+  app.addHook("onRequest", createGlobalApiKeyGuard(config.apiKey, accounts));
 
   // Cloud uploads stream raw binary bodies straight to OpenList instead of
   // buffering them in memory.

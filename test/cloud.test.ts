@@ -28,6 +28,7 @@ import {
 } from "../src/openlist.js";
 import { ServiceStateStore } from "../src/service-state.js";
 import { Sha256Service } from "../src/sha256.js";
+import { installDefaultApiKey } from "./test-api-key.js";
 
 const PASSWORD = "password123";
 const API_KEY = "test-key-0123456789abcdef0123456789abcdef";
@@ -204,6 +205,7 @@ async function createHarness(options: HarnessOptions = {}) {
     cloud,
     serviceState,
   });
+  const rawInject = installDefaultApiKey(app, API_KEY);
 
   const admin = await register(app, "boss", "admin@example.com");
   const user = await register(app, "alice", "alice@example.com");
@@ -219,6 +221,7 @@ async function createHarness(options: HarnessOptions = {}) {
 
   return {
     app,
+    rawInject,
     openlist,
     cloud,
     serviceState,
@@ -275,6 +278,14 @@ test("cloud endpoints require an administrator account", async (t) => {
   });
   assert.equal(normalUser.statusCode, 403);
   assert.equal((normalUser.json() as { error: string }).error, "forbidden");
+
+  const userWithoutKey = await harness.rawInject({
+    method: "GET",
+    url: "/api/admin/cloud/list",
+    headers: { authorization: `Bearer ${harness.user.token}` },
+  });
+  assert.equal(userWithoutKey.statusCode, 401);
+  assert.equal((userWithoutKey.json() as { error: string }).error, "unauthorized");
 
   const admin = await harness.app.inject({
     method: "GET",

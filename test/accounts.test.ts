@@ -15,6 +15,7 @@ import { MailService } from "../src/mails.js";
 import { ServiceStateStore } from "../src/service-state.js";
 import { Sha256Service } from "../src/sha256.js";
 import { FakeOpenList } from "./fake-openlist.js";
+import { installDefaultApiKey } from "./test-api-key.js";
 
 const API_KEY = "test-key-0123456789abcdef0123456789abcdef";
 const PASSWORD = "password123";
@@ -88,9 +89,11 @@ async function createHarness(options: HarnessOptions = {}) {
     cloud,
     serviceState,
   });
+  const rawInject = installDefaultApiKey(app, API_KEY);
 
   return {
     app,
+    rawInject,
     serviceState,
     async close() {
       await app.close();
@@ -585,7 +588,7 @@ test("account tokens do not replace the API key on download endpoints", async (t
 
   const { token } = await register(harness.app, "alice", "alice@example.com");
 
-  const withToken = await harness.app.inject({
+  const withToken = await harness.rawInject({
     method: "GET",
     url: "/api/download?module=sympathy",
     headers: { authorization: `Bearer ${token}` },

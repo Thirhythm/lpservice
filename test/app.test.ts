@@ -18,6 +18,7 @@ import { Sha256Service } from "../src/sha256.js";
 import { FakeOpenList } from "./fake-openlist.js";
 
 const API_KEY = "test-key-0123456789abcdef0123456789abcdef";
+const PASSWORD = "password123";
 const HELLO_SHA256 = "b94d27b9934d3e08a52e52d7da7dabfac484efe37a5380ee9088f7ace2efcde9";
 
 interface HarnessOptions {
@@ -123,6 +124,51 @@ test("health is public and API endpoints require the key", async (t) => {
     headers: { "x-api-key": "wrong-key" },
   });
   assert.equal(wrong.statusCode, 401);
+});
+
+test("all API endpoints require the key except login", async (t) => {
+  const harness = await createHarness();
+  t.after(() => harness.close());
+
+  const registerWithoutKey = await harness.app.inject({
+    method: "POST",
+    url: "/api/account/register",
+    payload: { username: "alice", email: "alice@example.com", password: PASSWORD },
+  });
+  assert.equal(registerWithoutKey.statusCode, 401);
+  assert.equal((registerWithoutKey.json() as { error: string }).error, "unauthorized");
+
+  const loginWithoutKey = await harness.app.inject({
+    method: "POST",
+    url: "/api/account/login",
+    payload: { identifier: "nobody", password: PASSWORD },
+  });
+  assert.equal(loginWithoutKey.statusCode, 401);
+  assert.equal((loginWithoutKey.json() as { error: string }).error, "invalid_credentials");
+
+  const registered = await harness.app.inject({
+    method: "POST",
+    url: "/api/account/register",
+    headers: { "x-api-key": API_KEY },
+    payload: { username: "alice", email: "alice@example.com", password: PASSWORD },
+  });
+  assert.equal(registered.statusCode, 201, registered.body);
+  const token = (registered.json() as { token: string }).token;
+
+  const meWithoutKey = await harness.app.inject({
+    method: "GET",
+    url: "/api/account/me",
+    headers: { authorization: `Bearer ${token}` },
+  });
+  assert.equal(meWithoutKey.statusCode, 401);
+  assert.equal((meWithoutKey.json() as { error: string }).error, "unauthorized");
+
+  const meWithKey = await harness.app.inject({
+    method: "GET",
+    url: "/api/account/me",
+    headers: { authorization: `Bearer ${token}`, "x-api-key": API_KEY },
+  });
+  assert.equal(meWithKey.statusCode, 200);
 });
 
 test("download returns sorted OpenList direct links with signature", async (t) => {

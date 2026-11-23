@@ -6,7 +6,7 @@
 - 本地存储挂载在 OpenList 根路径 `/`，磁盘目录为 `/home/user000/openlist`。
 - 当前仅开放模块 `sympathy`，对应 OpenList 路径 `/SongPackages/Sympathy`。
 - 只扫描模块目录下的顶层文件，不递归子目录。
-- 下载与 SHA256 接口使用单个 API Key，支持 `X-API-Key` 和 `Authorization: Bearer`。
+- 所有 API 接口使用单个 API Key（登录接口除外），支持 `X-API-Key` 和 `Authorization: Bearer`；管理后台的 `reviewer` 及以上账户会话可免 Key。
 - 账户接口支持邮箱注册、用户名/邮箱 + 密码登录、修改账户信息、JSON 配置同步和权限组。
 - 权限组为 `superadmin`（超级管理员）、`admin`（管理员）、`reviewer`（审核员）、`user`（普通用户）；`ADMIN_EMAILS` 和 `SUPER_ADMIN_EMAILS` 指定注册时自动获得的角色。
 - 邮件接口：管理员只能发布、修改、删除自己发布的邮件；超级管理员可管理全部邮件；普通账户只能获取自己的邮件列表、标记已读和删除自己的副本。
@@ -92,7 +92,7 @@ curl http://127.0.0.1:3000/healthz
 | --- | --- | --- | --- |
 | `PORT` | 否 | `3000` | HTTP 监听端口 |
 | `HOST` | 否 | `127.0.0.1` | 监听地址；使用 Nginx 反代时保持默认 |
-| `API_KEY` | 是 | 无 | 客户端鉴权 Key，长度至少 32 字符 |
+| `API_KEY` | 是 | 无 | 所有 API 请求的鉴权 Key（登录接口除外），长度至少 32 字符 |
 | `OPENLIST_BASE_URL` | 是 | 无 | OpenList 地址，例如 `http://127.0.0.1:5244` |
 | `OPENLIST_USERNAME` | 条件必填 | 无 | OpenList 用户名；未设置 Token 时必填 |
 | `OPENLIST_PASSWORD` | 条件必填 | 无 | OpenList 密码；未设置 Token 时必填 |
@@ -165,29 +165,31 @@ OPENLIST_LOCAL_ROOT=/home/user000/openlist
 
 ## 鉴权
 
-服务有两套互不影响的身份：
+除 `POST /api/account/login` 外，所有 `/api/*` 请求默认要求 API Key。账户 token 用于识别用户和角色；管理后台使用 `reviewer`、`admin` 或 `superadmin` 账户登录后，后续请求可以只带账户 token，服务端识别到管理角色后免除 API Key。普通用户、匿名请求以及下载/SHA256 接口必须携带 API Key。
 
-| 接口 | 鉴权方式 |
-| --- | --- |
-| `/api/download`、`/api/sha256` | API Key |
-| `/api/account/*` | 登录后获得的账户 token |
-| `/api/mails`、`/api/mails/*` | 登录后获得的账户 token |
-| `/api/admin/mails`、`/api/admin/mails/*` | 登录后获得的账户 token，且角色为 `admin` 或 `superadmin` |
-| `/api/admin/cloud/*` | 浏览、搜索、重命名、移动、删除：`reviewer` 及以上；新建目录、复制、上传：`admin` 及以上 |
-| `/api/admin/users` | 登录后获得的账户 token，且角色为 `admin` 或 `superadmin` |
-| `/api/admin/users/{id}/status`、`DELETE /api/admin/users/{id}` | 登录后获得的账户 token，`admin` 只能操作 `user` 账户，`superadmin` 可操作所有非超级管理员账户 |
-| `/api/dashboard/overview` | 登录后获得的账户 token，且角色为 `reviewer` 及以上 |
-| `/api/superadmin/*` | 登录后获得的账户 token，且角色必须为 `superadmin` |
-| `/dashboard`、`/dashboard/*` | 无需鉴权，返回静态管理后台页面；页面内通过账户 token 调用受保护接口 |
-| `/healthz` | 无需鉴权 |
+| 接口 | API Key | 账户 token / 角色 |
+| --- | --- | --- |
+| `/api/account/login` | 不需要 | 不需要；验证用户名/邮箱和密码后返回 token |
+| `/api/account/register` | 需要 | 不需要；注册成功后返回 token |
+| `/api/account/me`、`/api/account/password`、`/api/account/config`、`/api/account/logout` | 需要；`reviewer` 及以上可免 | 需要 |
+| `/api/mails`、`/api/mails/*` | 需要；`reviewer` 及以上可免 | 需要 |
+| `/api/admin/mails`、`/api/admin/mails/*` | 需要；`reviewer` 及以上可免 | 需要，且角色为 `admin` 或 `superadmin` |
+| `/api/admin/cloud/*` | 需要；`reviewer` 及以上可免 | 需要；浏览、搜索、重命名、移动、删除：`reviewer` 及以上；新建目录、复制、上传：`admin` 及以上 |
+| `/api/admin/users` | 需要；`reviewer` 及以上可免 | 需要，且角色为 `admin` 或 `superadmin` |
+| `/api/admin/users/{id}/status`、`DELETE /api/admin/users/{id}` | 需要；`reviewer` 及以上可免 | 需要；`admin` 只能操作 `user` 账户，`superadmin` 可操作所有非超级管理员账户 |
+| `/api/dashboard/overview` | 需要；`reviewer` 及以上可免 | 需要，且角色为 `reviewer` 及以上 |
+| `/api/superadmin/*` | 需要；`reviewer` 及以上可免 | 需要，且角色必须为 `superadmin` |
+| `/api/download`、`/api/sha256` | 需要；账户 token 不免除 | 不需要 |
+| `/dashboard`、`/dashboard/*` | 不需要 | 不需要；返回静态管理后台页面 |
+| `/healthz` | 不需要 | 不需要 |
 
-账户 token 不能用于下载接口，API Key 也不能用于账户、邮件或云资源接口。角色不足时返回 `403 forbidden`。
+API Key 是服务级门槛，不能替代账户 token；账户 token 也不能用于下载/SHA256。角色不足时返回 `403 forbidden`。
 
-停服维护开启后，`/api/download`、`/api/sha256` 返回 `503 service_maintenance`；已登录的 `user` 访问账户和邮件接口也会返回 503，`reviewer`、`admin`、`superadmin` 不受影响。登录、注册接口仍然可用。
+停服维护开启后，`/api/download`、`/api/sha256` 返回 `503 service_maintenance`；已登录的 `user` 访问账户和邮件接口也会返回 503，`reviewer`、`admin`、`superadmin` 不受影响。`/api/account/login` 始终可用；`/api/account/register` 需要 API Key，但不做停服拦截。
 
 ### API Key
 
-`/api/download` 和 `/api/sha256` 任选一种方式：
+除 `/api/account/login` 外，所有 `/api/*` 请求都需要 API Key。单独调用时，任选一种方式：
 
 ```http
 X-API-Key: <API_KEY>
@@ -196,6 +198,15 @@ X-API-Key: <API_KEY>
 ```http
 Authorization: Bearer <API_KEY>
 ```
+
+同时使用账户 token 时，API Key 必须放在 `X-API-Key`，`Authorization` 留给账户 token：
+
+```http
+X-API-Key: <API_KEY>
+Authorization: Bearer <token>
+```
+
+管理后台使用 `reviewer`、`admin` 或 `superadmin` 账户登录后，可以只带账户 token，不需要 API Key。普通用户、匿名请求以及 `/api/download`、`/api/sha256` 必须携带 API Key。
 
 鉴权失败返回：
 
@@ -221,6 +232,7 @@ Authorization: Bearer <token>
 - 默认有效期 30 天，每次使用自动顺延；无操作超过期限后失效。
 - 登出会立即撤销当前 token。
 - token 缺失、错误或过期时返回 `401 unauthorized`。
+- 普通用户调用账户、邮件等接口时，还需同时携带 API Key；`reviewer`、`admin`、`superadmin` 会话可只带 token。
 
 服务日志默认会对 `authorization` 和 `x-api-key` 请求头做脱敏。
 
@@ -231,7 +243,7 @@ LuoPulse Adornment Console 地址：`https://<你的域名>/dashboard`
 - 使用已有账户的用户名或邮箱 + 密码登录，仅 `superadmin`、`admin`、`reviewer` 可进入；`user` 账户会被拒绝并提示无权限。
 - 登录 token 保存在当前浏览器的 `localStorage` 中，退出登录后立即从浏览器和服务端撤销。
 - 页面使用自包含的 Material Design 3 风格实现，位于 `public/dashboard/`，由 Fastify 直接提供静态文件，无需前端构建步骤或外部 CDN。
-- 静态页面本身无需鉴权，但所有数据接口仍然校验账户 token 和角色；页面响应带有 CSP、`X-Frame-Options`、`X-Content-Type-Options` 等安全头。
+- 静态页面本身无需鉴权，但所有数据接口仍然校验账户 token 和角色；`reviewer` 及以上账户会话免 API Key，普通用户仍需携带 Key。页面响应带有 CSP、`X-Frame-Options`、`X-Content-Type-Options` 等安全头。
 - 路由使用 hash：`#/overview`、`#/users`、`#/cloud`、`#/mails`、`#/maintenance`，默认进入仪表板。
 
 ### 功能与角色
@@ -262,6 +274,8 @@ LuoPulse Adornment Console 地址：`https://<你的域名>/dashboard`
 ## API 说明
 
 端点: https://lpserver.thirhythm.top
+
+以下示例为简洁起见默认省略 `X-API-Key`；除 `/api/account/login` 外，所有请求都需要携带。普通用户调用账户、邮件接口时，请同时提供 `X-API-Key` 和 `Authorization`。
 
 ### 获取模块文件下载链接
 
@@ -885,7 +899,7 @@ Content-Type: application/json
 - `/api/download`、`/api/sha256` 返回 `503 service_maintenance`。
 - `user` 角色访问 `/api/account/*`、`/api/mails*` 返回 503。
 - `reviewer`、`admin`、`superadmin` 和后台管理接口不受影响。
-- 登录、注册接口保持可用，便于管理员在维护期间处理事务。
+- 登录接口保持可用；注册接口需要 API Key，但不做停服拦截。
 
 ### 管理后台数据接口
 
@@ -1006,7 +1020,7 @@ GET /healthz
 | 400 | `unknown_recipient` | 邮件收件人用户名或邮箱不存在，响应包含 `recipient` |
 | 400 | `invalid_json` | 请求体不是合法 JSON |
 | 400 | `invalid_path` | 云资源路径非法或超出 `OPENLIST_BASE_PATH` |
-| 401 | `unauthorized` | API Key 或账户 token 缺失、错误或已过期 |
+| 401 | `unauthorized` | API Key 缺失/错误（登录接口除外），或账户 token 缺失、错误、已过期 |
 | 401 | `invalid_credentials` | 用户名/邮箱或密码错误 |
 | 403 | `account_disabled` | 账户已被禁用 |
 | 403 | `forbidden` | 角色不足、修改超级管理员/自己的账户、管理员操作非 `user` 账户、管理他人邮件，或审核员访问 `/SongPackages` 外的路径/目录 |
@@ -1222,7 +1236,7 @@ which node
 systemctl restart lpserver
 ```
 
-3. 通知所有客户端更新 Key。
+3. 通知所有客户端更新 Key；管理后台使用管理账户登录，无需更新 Key。
 
 ### 备份账户数据库
 
@@ -1294,7 +1308,7 @@ npm run dev         # 开发模式，自动重载
 
 - OpenList 登录、Token 过期重登、分页
 - `/d/` 链接编码与 sign
-- API Key 鉴权
+- 全局 API Key 鉴权（登录豁免、管理角色免 Key）
 - 账户注册、用户名/邮箱登录、登出和 token 失效
 - `ADMIN_EMAILS` / `SUPER_ADMIN_EMAILS` 角色与超级管理员任免
 - 账户资料、密码修改与其他会话失效
@@ -1397,7 +1411,7 @@ grep '^API_KEY=' .env | awk -F= '{print "API_KEY length:", length($2)}'
 - 生产环境务必使用 HTTPS。
 - 账户密码使用 scrypt 加盐哈希，账户 token 只保存 SHA-256；token 等同于密码，不要写入日志。
 - `ADMIN_EMAILS` / `SUPER_ADMIN_EMAILS` 只在注册时决定角色，后续修改环境变量不会自动提升已有账户；已有账户的角色由超级管理员在后台任免。
-- 注册接口对外开放，如需限制可在 Nginx 侧增加访问控制或自定义注册审核。
+- 注册接口需要 API Key；如需进一步限制可在 Nginx 侧增加访问控制或自定义注册审核。
 - 定期轮换 API Key。
 - 服务默认只监听 `127.0.0.1`，不要直接暴露 Node 端口，统一走 Nginx。
 - 如需进一步限制来源，可在 Nginx 中配置 `allow` / `deny`。
