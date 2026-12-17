@@ -1,0 +1,49 @@
+[package]
+name = "lpservice"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[[bin]]
+name = "lpservice"
+path = "src/main.rs"
+
+[lib]
+name = "lpservice"
+path = "src/lib.rs"
+
+[dependencies]
+async-trait = "0.1"
+axum = "0.8"
+base64 = "0.22"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+dotenvy = "0.15"
+flate2 = "1"
+futures-util = "0.3"
+hex = "0.4"
+http-body-util = "0.1"
+lettre = { version = "0.11", default-features = false, features = ["builder", "hostname", "smtp-transport", "tokio1", "tokio1-rustls-tls"] }
+r2d2 = "0.8"
+r2d2_sqlite = "0.37"
+rand = "0.8"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
+rusqlite = { version = "0.42", features = ["bundled"] }
+rust-embed = { version = "8", features = ["interpolate-folder-path"] }
+scrypt = "0.11"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tempfile = "3"
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+tokio-util = { version = "0.7", features = ["io"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+unicode-normalization = "0.1"
+url = "2"
+uuid = { version = "1", features = ["v4"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+tower = { version = "0.5", features = ["util"] }
