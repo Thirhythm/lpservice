@@ -15,7 +15,7 @@ use crate::time::now_iso;
 
 /// The dashboard is compiled into the binary; frontend changes require a rebuild.
 #[derive(RustEmbed)]
-#[folder = "$CARGO_MANIFEST_DIR/../public/dashboard/"]
+#[folder = "$CARGO_MANIFEST_DIR/public/dashboard/"]
 struct DashboardAssets;
 
 const CONTENT_SECURITY_POLICY: &str = "default-src 'self'; base-uri 'none'; connect-src 'self'; font-src 'self'; form-action 'self'; frame-ancestors 'none'; img-src 'self' data:; object-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'";

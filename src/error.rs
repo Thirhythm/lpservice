@@ -101,7 +101,7 @@ impl IntoResponse for ApiError {
         if self.status == StatusCode::UNAUTHORIZED {
             response.headers_mut().insert(
                 header::WWW_AUTHENTICATE,
-                HeaderValue::from_static("Bearer realm=\"lpserver\""),
+                HeaderValue::from_static("Bearer realm=\"lpservice\""),
             );
         }
         response
@@ -247,7 +247,7 @@ mod tests {
         assert_eq!(status, StatusCode::UNAUTHORIZED);
         assert_eq!(
             headers.get(header::WWW_AUTHENTICATE).unwrap(),
-            "Bearer realm=\"lpserver\""
+            "Bearer realm=\"lpservice\""
         );
         assert_eq!(body["error"], "unauthorized");
         assert_eq!(body["message"], "missing or invalid API key");

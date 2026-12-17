@@ -140,7 +140,7 @@ async fn api_requires_api_key() {
     assert_eq!(response.status, StatusCode::UNAUTHORIZED);
     assert_eq!(
         response.headers.get(header::WWW_AUTHENTICATE).unwrap(),
-        "Bearer realm=\"lpserver\""
+        "Bearer realm=\"lpservice\""
     );
     assert!(response.body.contains(r#""error":"unauthorized""#));
 }
@@ -175,7 +175,7 @@ async fn strict_api_key_paths_use_their_own_guard() {
     assert_eq!(response.status, StatusCode::UNAUTHORIZED);
     assert_eq!(
         response.headers.get(header::WWW_AUTHENTICATE).unwrap(),
-        "Bearer realm=\"lpserver\""
+        "Bearer realm=\"lpservice\""
     );
 
     let session_only = call(

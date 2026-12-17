@@ -1,0 +1,26 @@
+[Unit]
+Description=lpservice file download and SHA256 API
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=user000
+Group=user000
+WorkingDirectory=/opt/lpservice
+EnvironmentFile=/opt/lpservice/.env
+ExecStart=/opt/lpservice/lpservice
+Restart=on-failure
+RestartSec=5
+
+# OpenList files must be readable by the service user. The SHA256 cache and the
+# SQLite database are written to ./data, so that directory must exist and be
+# writable.
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=/opt/lpservice/data
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

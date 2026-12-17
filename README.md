@@ -1,4 +1,4 @@
-# lpserver
+# lpservice
 
 基于 OpenList 的文件下载直链与 SHA256 校验 API。
 
@@ -16,7 +16,7 @@
 - 超级管理员可通过 `/api/superadmin/*` 任免任意账户（包括授予或撤销超级管理员角色），并切换服务“正常运行 / 停服维护”状态。
 - 内置 `/dashboard` 管理后台（LuoPulse Adornment Console），使用自包含的 Material Design 3 风格前端，按角色提供仪表板、用户管理、云资源、邮件和维护模式。
 - 每封邮件最多在云端保留 30 天，过期后自动从数据库彻底删除。
-- 账户与邮件数据使用 Node.js 内置 SQLite 持久化，要求 Node.js >= 22.13。
+- 服务用 Rust 编写，编译为单个静态二进制，不依赖 Node.js 运行时；账户与邮件数据保存在同一个 SQLite 文件中（`ACCOUNT_DB_PATH`）。
 
 ## 目录
 
@@ -36,17 +36,15 @@
 
 ## 快速开始
 
-要求 Node.js >= 22.13。
+要求 Rust 1.85+ 与 Cargo。
 
 ```bash
-npm ci
-
 # 创建配置文件
 cp .env.example .env
 # Windows cmd 使用：copy .env.example .env
 
 # 生成 API Key，并写入 .env 的 API_KEY
-node -e "console.log(require('node:crypto').randomBytes(32).toString('hex'))"
+openssl rand -hex 32
 ```
 
 编辑 `.env`，至少填写：
@@ -66,17 +64,17 @@ OPENLIST_LOCAL_ROOT=/home/user000/openlist
 OPENLIST_TOKEN=<OpenList全局API Token>
 ```
 
-启动开发服务：
+启动开发服务（自动加载项目根目录的 `.env`，已存在的环境变量优先，不会被覆盖）：
 
 ```bash
-npm run dev
+cargo run
 ```
 
-服务默认监听 `127.0.0.1:3000`。生产环境使用：
+服务默认监听 `127.0.0.1:3000`。生产环境编译为发布版单二进制：
 
 ```bash
-npm run build
-npm start
+cargo build --release
+./target/release/lpservice
 ```
 
 检查是否启动成功：
@@ -94,6 +92,7 @@ curl http://127.0.0.1:3000/healthz
 | --- | --- | --- | --- |
 | `PORT` | 否 | `3000` | HTTP 监听端口 |
 | `HOST` | 否 | `127.0.0.1` | 监听地址；使用 Nginx 反代时保持默认 |
+| `LOG_LEVEL` | 否 | `info` | stdout JSON 日志级别：`trace` / `debug` / `info` / `warn` / `error` |
 | `API_KEY` | 是 | 无 | 所有 API 请求的鉴权 Key（登录接口除外），长度至少 32 字符 |
 | `OPENLIST_BASE_URL` | 是 | 无 | OpenList 地址，例如 `http://127.0.0.1:5244` |
 | `OPENLIST_USERNAME` | 条件必填 | 无 | OpenList 用户名；未设置 Token 时必填 |
@@ -168,7 +167,7 @@ OPENLIST_LOCAL_ROOT=/home/user000/openlist
 1. `OPENLIST_PUBLIC_URL`（显式配置时）
 2. 当前请求的域名与协议（默认），例如 `https://你的域名/d/...`
 
-因此默认不会再把 `http://127.0.0.1:5244/...` 这类内网地址返回给客户端。链接中的 `/d/` 必须由 Nginx 反代到 OpenList（`deploy/nginx-lpserver.conf` 已包含该配置）；反向代理需传递 `Host` 和 `X-Forwarded-Proto`。如果 OpenList 有独立的公网域名，也可以设置 `OPENLIST_PUBLIC_URL` 让链接固定指向该域名。
+因此默认不会再把 `http://127.0.0.1:5244/...` 这类内网地址返回给客户端。链接中的 `/d/` 必须由 Nginx 反代到 OpenList（`deploy/nginx-lpservice.conf` 已包含该配置）；反向代理需传递 `Host` 和 `X-Forwarded-Proto`。如果 OpenList 有独立的公网域名，也可以设置 `OPENLIST_PUBLIC_URL` 让链接固定指向该域名。
 
 `/d/` 下载链接本身不经过本服务鉴权，任何人（包括未登录的客户端用户）拿到链接即可下载；获取链接的接口仍按[鉴权](#鉴权)规则校验 API Key。
 
@@ -254,7 +253,7 @@ LuoPulse Adornment Console 地址：`https://<你的域名>/dashboard`
 - 使用已有账户的邮箱 + 密码登录，`superadmin`、`admin`、`reviewer`、`user` 均可进入；`user` 账户看到“我的谱面”“投递谱面”和账户设置，可在“投递谱面”上传 `.lpz`，并在“我的谱面”查看、下载和删除自己的谱面；`reviewer` 也可通过“投递谱面”上传自己的 `.lpz`。
 - 登录页提供“忘记密码”和“注册”入口，两者都通过邮箱验证码完成；注册仅接受主流邮箱域名。
 - 登录 token 保存在当前浏览器的 `localStorage` 中，退出登录后立即从浏览器和服务端撤销。
-- 页面使用自包含的 Material Design 3 风格实现，位于 `public/dashboard/`，由 Fastify 直接提供静态文件，无需前端构建步骤或外部 CDN。
+- 页面使用自包含的 Material Design 3 风格实现，位于 `public/dashboard/`，编译期通过 `rust-embed` 内嵌进二进制，由服务直接返回，无需前端构建步骤或外部 CDN；修改前端后需要重新编译。
 - 静态页面本身无需鉴权，但所有数据接口仍然校验账户 token 和角色；`reviewer` 及以上账户会话免 API Key，普通用户仍需携带 Key。页面响应带有 CSP、`X-Frame-Options`、`X-Content-Type-Options` 等安全头。
 - 路由使用 hash：`#/overview`、`#/users`、`#/cloud`、`#/mails`、`#/maintenance`、`#/charts`、`#/submit`，按角色显示可用入口；`reviewer` 及以上默认进入仪表板，`user` 默认进入“我的谱面”。
 
@@ -287,7 +286,7 @@ LuoPulse Adornment Console 地址：`https://<你的域名>/dashboard`
 
 ## API 说明
 
-端点: https://lpserver.thirhythm.top
+端点: https://lpservice.thirhythm.top
 
 以下示例为简洁起见默认省略 `X-API-Key`；除登录、注册、找回密码等公开鉴权接口外，其余请求都需要携带。`user` 调用自身账户接口时可只带 `Authorization`，调用邮件等其他接口时请同时提供 `X-API-Key`。
 
@@ -1079,7 +1078,7 @@ Authorization: Bearer <reviewer/admin/superadmin token>
 {
   "system": {
     "sampledAt": "2026-11-22T13:00:00.100Z",
-    "hostname": "lpserver",
+    "hostname": "lpservice",
     "platform": "linux",
     "arch": "x64",
     "uptimeSeconds": 86400,
@@ -1254,8 +1253,8 @@ SHA256_CONCURRENCY=2
 注意事项：
 
 - 首次请求需要计算全部未缓存文件，大文件可能耗时较长。
-- 服务已关闭 Node 的请求超时；Nginx 示例配置将读写超时设为 1800 秒。如果文件特别大，可继续调大。
-- 缓存目录必须可写；systemd 配置假设为 `/opt/lpserver/data`。
+- 服务不设全局请求超时；Nginx 示例配置将读写超时设为 1800 秒。如果文件特别大，可继续调大。
+- 缓存目录必须可写；systemd 配置假设为 `/opt/lpservice/data`。
 - 本地计算要求运行服务的用户对 `/home/user000/openlist` 有读权限。
 
 ## 下载链接说明
@@ -1270,24 +1269,32 @@ SHA256_CONCURRENCY=2
 
 以下步骤假设：
 
-- 项目部署在 `/opt/lpserver`
+- 项目部署在 `/opt/lpservice`
 - 服务用户为 `user000`
-- Node 位于 `/usr/bin/node`
 - OpenList 与本服务在同一台服务器
 
 请根据实际情况调整路径和用户。
 
 ### 1. 构建
 
+在仓库根目录编译发布版二进制。推荐静态链接，服务器无需再准备其他运行时：
+
 ```bash
-cd /opt/lpserver
-npm ci
-npm run build
-mkdir -p data
-chown -R user000:user000 /opt/lpserver
+rustup target add x86_64-unknown-linux-musl
+cargo build --release --target x86_64-unknown-linux-musl
 ```
 
-管理后台静态文件位于 `public/dashboard/`，服务按 `dist/index.js` 的同级目录 `../public/dashboard` 查找资源。部署时请保留整个项目目录（至少同时保留 `dist/` 和 `public/`），不要只复制 `dist/`。
+也可以直接 `cargo build --release`，产物为 `target/release/lpservice`。
+
+管理后台静态资源位于 `public/dashboard/`，编译期已内嵌进二进制；修改前端后必须重新编译。部署时只需要 `lpservice` 二进制和 `.env`，不再需要源码或 `public/` 目录。
+
+安装到 `/opt/lpservice`：
+
+```bash
+install -d -o user000 -g user000 /opt/lpservice/data
+install -m 755 target/x86_64-unknown-linux-musl/release/lpservice /opt/lpservice/lpservice
+chown -R user000:user000 /opt/lpservice
+```
 
 确认 `user000` 能读取 OpenList 文件：
 
@@ -1297,33 +1304,33 @@ sudo -u user000 test -r /home/user000/openlist/SongPackages/Sympathy && echo rea
 
 ### 2. 配置
 
-编辑 `/opt/lpserver/.env`，填写 OpenList 密码或 Token，并按需设置 `OPENLIST_PUBLIC_URL`。
+编辑 `/opt/lpservice/.env`，填写 OpenList 密码或 Token，并按需设置 `OPENLIST_PUBLIC_URL`。
 
 建议收紧配置文件权限：
 
 ```bash
-chmod 600 /opt/lpserver/.env
+chmod 600 /opt/lpservice/.env
 ```
 
 ### 3. systemd
 
 ```bash
-cp deploy/lpserver.service /etc/systemd/system/lpserver.service
+cp deploy/lpservice.service /etc/systemd/system/lpservice.service
 systemctl daemon-reload
-systemctl enable --now lpserver
-systemctl status lpserver
+systemctl enable --now lpservice
+systemctl status lpservice
 ```
 
 查看日志：
 
 ```bash
-journalctl -u lpserver -f
+journalctl -u lpservice -f
 ```
 
 ### 4. Nginx
 
 ```bash
-cp deploy/nginx-lpserver.conf /etc/nginx/conf.d/lpserver.conf
+cp deploy/nginx-lpservice.conf /etc/nginx/conf.d/lpservice.conf
 nginx -t
 systemctl reload nginx
 ```
@@ -1352,62 +1359,30 @@ curl -H "X-API-Key: <API_KEY>" \
 
 然后在浏览器中打开 `https://api.example.com/dashboard`，使用管理员账户登录并确认对应角色的导航与功能可见。
 
-### 在 1Panel 面板上安装 Node.js
+### 在服务器上准备 Rust 工具链
 
-1Panel 有两种方式。按本项目的 systemd 部署方案，推荐方式一。
-
-#### 方式一：在宿主机安装（推荐，适配 systemd）
-
-1. 打开 1Panel → 主机 → 终端，或直接 SSH 登录服务器。
-2. 确认系统类型：
+如果直接在服务器上编译（与 systemd 方案配套）：
 
 ```bash
-cat /etc/os-release
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
+source "$HOME/.cargo/env"
+rustc -V
 ```
 
-3. Ubuntu / Debian：
+静态链接需要 musl 工具链：
 
 ```bash
-curl -fsSL https://deb.nodesource.com/setup_22.x | sudo -E bash -
-sudo apt-get install -y nodejs
+rustup target add x86_64-unknown-linux-musl
+sudo apt-get install -y musl-tools   # Debian / Ubuntu
 ```
 
-Rocky / AlmaLinux / CentOS Stream / Fedora：
+`rustup` 安装在当前用户目录下，不影响 systemd：服务直接运行编译好的二进制，服务器上不需要保留工具链。也可以在本地或 CI 构建完成后，只把 `lpservice` 二进制和 `.env` 上传到服务器。
 
-```bash
-curl -fsSL https://rpm.nodesource.com/setup_22.x | sudo bash -
-sudo dnf install -y nodejs
-```
-
-4. 验证：
-
-```bash
-node -v    # 需要 >= 22.13，推荐 22.x LTS 或 24 LTS
-npm -v
-which node
-```
-
-5. 如果 `which node` 不是 `/usr/bin/node`，把 `deploy/lpserver.service` 中的 `ExecStart` 改成实际路径。
-6. 之后按上一节完成构建与 systemd 配置。
-
-不建议用 nvm 安装后再配 systemd：nvm 的 Node 只对当前 shell 生效，systemd 默认找不到。若坚持使用 nvm，需要在 unit 中写 Node 的绝对路径并显式设置环境变量。
-
-#### 方式二：使用 1Panel 的 Node.js 运行环境（容器化）
-
-1Panel → 运行环境 → Node.js 运行环境 → 创建，选择 22 LTS。
-
-注意这种方式本质是容器，不是宿主机安装：
-
-- 启动命令示例：`npm ci && npm run build && node dist/index.js`
-- 需要把 `/home/user000/openlist` 挂载进容器，并把 `OPENLIST_LOCAL_ROOT` 改成容器内路径。
-- 容器内的 `127.0.0.1` 不是宿主机，`OPENLIST_BASE_URL` 必须改成容器可访问的地址，例如同一 Docker 网络中的 OpenList 服务名，或 `host.docker.internal`（需配置 host-gateway）。
-- 该方式不使用 systemd，由 1Panel 管理容器，`deploy/lpserver.service` 不再适用。
-
-本项目推荐方式一：SHA256 本地兜底需要直接读取宿主机文件，OpenList 通过 `127.0.0.1:5244` 访问也最省事。
+如果坚持用容器运行，需要把 `/home/user000/openlist` 挂载进容器并把 `OPENLIST_LOCAL_ROOT` 改成容器内路径；容器内的 `127.0.0.1` 不是宿主机，`OPENLIST_BASE_URL` 也要改成容器可访问的地址。此时不使用 systemd，由容器平台管理进程。本项目推荐宿主机 + systemd：SHA256 本地兜底需要直接读取宿主机文件，OpenList 通过 `127.0.0.1:5244` 访问也最省事。
 
 #### 在 1Panel 中配置反向代理
 
-1Panel 的 OpenResty 配置由面板统一管理。不要把 `deploy/nginx-lpserver.conf` 直接复制到 `/etc/nginx/conf.d/`，该目录可能不在 1Panel OpenResty 的 include 路径中。
+1Panel 的 OpenResty 配置由面板统一管理。不要把 `deploy/nginx-lpservice.conf` 直接复制到 `/etc/nginx/conf.d/`，该目录可能不在 1Panel OpenResty 的 include 路径中。
 
 推荐步骤：
 
@@ -1419,9 +1394,9 @@ which node
 
 说明：
 
-- 通过 IP 访问出现 OpenResty 的 404，通常是没有匹配到站点（`server_name` 不匹配），不是 lpserver 返回的。
+- 通过 IP 访问出现 OpenResty 的 404，通常是没有匹配到站点（`server_name` 不匹配），不是 lpservice 返回的。
 - 如果使用域名，可以用 `curl -H "Host: 你的域名" http://服务器IP/healthz` 测试。
-- 如果改成反向代理后出现 502，说明 OpenResty 无法访问 `127.0.0.1:3000`。确认 lpserver 正在监听，并检查 OpenResty 是否为容器网络；容器内访问宿主机可用 `host.docker.internal` 或宿主机网关地址。
+- 如果改成反向代理后出现 502，说明 OpenResty 无法访问 `127.0.0.1:3000`。确认 lpservice 正在监听，并检查 OpenResty 是否为容器网络；容器内访问宿主机可用 `host.docker.internal` 或宿主机网关地址。
 - 反向代理的超时时间需要在 1Panel 站点配置中调大，否则首次 SHA256 计算可能被截断。
 
 ## 运维
@@ -1432,27 +1407,27 @@ which node
 2. 重启服务：
 
 ```bash
-systemctl restart lpserver
+systemctl restart lpservice
 ```
 
 3. 通知所有客户端更新 Key；管理后台使用管理账户登录，无需更新 Key。
 
 ### 备份账户数据库
 
-账户数据保存在 `ACCOUNT_DB_PATH`（默认 `/opt/lpserver/data/accounts.db`）。SQLite 使用 WAL 模式，复制前建议先停止服务：
+账户数据保存在 `ACCOUNT_DB_PATH`（默认 `/opt/lpservice/data/accounts.db`）。SQLite 使用 WAL 模式，复制前建议先停止服务：
 
 ```bash
-systemctl stop lpserver
-cp /opt/lpserver/data/accounts.db* /path/to/backup/
-systemctl start lpserver
+systemctl stop lpservice
+cp /opt/lpservice/data/accounts.db* /path/to/backup/
+systemctl start lpservice
 ```
 
 ### 清空 SHA256 缓存
 
 ```bash
-systemctl stop lpserver
-rm -f /opt/lpserver/data/hash-cache.json
-systemctl start lpserver
+systemctl stop lpservice
+rm -f /opt/lpservice/data/hash-cache.json
+systemctl start lpservice
 ```
 
 下次请求会重新计算并生成缓存。也可以在服务运行时只删除单个条目，但需要先停止服务避免覆盖。
@@ -1460,29 +1435,29 @@ systemctl start lpserver
 ### 更新代码
 
 ```bash
-cd /opt/lpserver
-npm ci
-npm run build
-systemctl restart lpserver
+cd /path/to/lpservice
+cargo build --release --target x86_64-unknown-linux-musl
+install -m 755 target/x86_64-unknown-linux-musl/release/lpservice /opt/lpservice/lpservice
+systemctl restart lpservice
 ```
 
 ## 新增模块
 
-模块白名单定义在 `src/modules.ts`：
+模块白名单定义在 `src/modules.rs`：
 
-```ts
-export const MODULES = {
-  sympathy: { openlistPath: "SongPackages/Sympathy" },
-  // 新增模块示例
-  another: { openlistPath: "SongPackages/Another" },
-} as const satisfies Readonly<Record<string, ModuleDefinition>>;
+```rust
+pub const MODULES: &[(&str, &str)] = &[
+    ("sympathy", "SongPackages/Sympathy"),
+    // 新增模块示例
+    ("another", "SongPackages/Another"),
+];
 ```
 
-修改后重新构建并重启：
+修改后重新编译并重启：
 
 ```bash
-npm run build
-systemctl restart lpserver
+cargo build --release
+systemctl restart lpservice
 ```
 
 之后即可调用：
@@ -1497,10 +1472,11 @@ GET /api/sha256?module=another
 ## 开发与测试
 
 ```bash
-npm run typecheck   # TypeScript 类型检查
-npm test            # 运行测试（使用 mock OpenList，不依赖真实实例）
-npm run build       # 编译到 dist/
-npm run dev         # 开发模式，自动重载
+cargo fmt --check   # 代码格式检查
+cargo clippy        # 静态检查
+cargo test          # 运行测试（使用内置假 OpenList / 假邮件发送，不依赖真实实例）
+cargo build         # 调试构建
+cargo run           # 开发模式，自动加载 .env
 ```
 
 测试覆盖：
@@ -1551,8 +1527,8 @@ curl -v -H "X-API-Key: $API_KEY" ...
 
 服务默认用访问请求的域名生成下载链接。如果仍看到内网地址，按顺序检查：
 
-1. 反向代理是否传递了 `Host` 和 `X-Forwarded-Proto`，且 `trustProxy` 生效（本服务默认开启）。
-2. Nginx 是否配置了 `/d/` 反代到 OpenList（见 `deploy/nginx-lpserver.conf`）；未配置会让下载链接 404。
+1. 反向代理是否传递了 `Host` 和 `X-Forwarded-Proto`（服务会优先使用这两个头生成链接）。
+2. Nginx 是否配置了 `/d/` 反代到 OpenList（见 `deploy/nginx-lpservice.conf`）；未配置会让下载链接 404。
 3. 如需让链接固定指向 OpenList 自己的公网域名，设置：
 
 ```dotenv
@@ -1590,8 +1566,8 @@ sudo -u user000 ls -l /home/user000/openlist/SongPackages/Sympathy
 说明 `.env` 中的 `API_KEY` 为空、仍是 `.env.example` 的占位符 `replace-with-64-hex-chars`，或长度不足 32 字符。
 
 ```bash
-cd /opt/lpserver
-KEY=$(node -e "console.log(require('node:crypto').randomBytes(32).toString('hex'))")
+cd /opt/lpservice
+KEY=$(openssl rand -hex 32)
 sed -i "s|^API_KEY=.*|API_KEY=$KEY|" .env
 grep '^API_KEY=' .env | awk -F= '{print "API_KEY length:", length($2)}'
 ```
@@ -1617,7 +1593,7 @@ grep '^API_KEY=' .env | awk -F= '{print "API_KEY length:", length($2)}'
 - 注册接口公开，但要求白名单邮箱验证码；如需进一步限制可在 Nginx 侧增加访问控制。
 - 验证码发送依赖 `SMTP_*` 配置，建议使用独立邮箱账号并妥善保管授权码。
 - 定期轮换 API Key。
-- 服务默认只监听 `127.0.0.1`，不要直接暴露 Node 端口，统一走 Nginx。
+- 服务默认只监听 `127.0.0.1`，不要直接暴露服务端口，统一走 Nginx。
 - 如需进一步限制来源，可在 Nginx 中配置 `allow` / `deny`。
 - 下载直链本身不经过本服务鉴权，若文件敏感，请在 OpenList 侧启用签名或访问控制。
 - SHA256 缓存目录只允许服务用户读写。

@@ -269,7 +269,7 @@ impl ChartService {
         let pending_path = pending.path.clone();
 
         let temp_directory = tempfile::Builder::new()
-            .prefix("lpserver-chart-")
+            .prefix("lpservice-chart-")
             .tempdir()
             .map_err(|error| {
                 tracing::error!(error = %error, "failed to create the chart temp directory");
