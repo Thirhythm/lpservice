@@ -119,9 +119,11 @@ fn parse_cache(raw: &str) -> Result<BTreeMap<String, HashCacheEntry>, String> {
     let value: Value = serde_json::from_str(raw).map_err(|error| error.to_string())?;
     let version = value.get("version").and_then(Value::as_f64);
     let entries = value.get("entries").and_then(Value::as_object);
-    let entries = match (version, entries) {
-        (Some(version), Some(entries)) if version == 1.0 => entries,
-        _ => return Err("unsupported cache format".to_string()),
+    if version != Some(1.0) {
+        return Err("unsupported cache format".to_string());
+    }
+    let Some(entries) = entries else {
+        return Err("unsupported cache format".to_string());
     };
 
     let mut parsed = BTreeMap::new();

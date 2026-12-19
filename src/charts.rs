@@ -290,7 +290,7 @@ impl ChartService {
             let path = temp_file.clone();
             blocking::run(move || read_chart_metadata(&path))
                 .await
-                .map_err(|error| invalid_chart_package(error))?
+                .map_err(invalid_chart_package)?
         };
         if metadata.creator.is_empty()
             || normalize_username(&metadata.creator) != normalize_username(&params.username)

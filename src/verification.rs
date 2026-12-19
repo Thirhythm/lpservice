@@ -472,9 +472,7 @@ impl VerificationService {
 
     fn is_allowed_email_domain(&self, email: &str) -> bool {
         let domain = email_domain(email);
-        self.allowed_domains
-            .iter()
-            .any(|allowed| *allowed == domain)
+        self.allowed_domains.contains(&domain)
     }
 }
 

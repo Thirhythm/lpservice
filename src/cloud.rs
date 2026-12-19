@@ -403,17 +403,12 @@ impl CloudService {
         let limit_received = Arc::clone(&received);
         let limit_exceeded = Arc::clone(&exceeded);
         let stream = body.into_data_stream().map(move |chunk| {
-            let chunk = chunk.map_err(|error| {
-                std::io::Error::new(std::io::ErrorKind::Other, error.to_string())
-            })?;
+            let chunk = chunk.map_err(|error| std::io::Error::other(error.to_string()))?;
             let total =
                 limit_received.fetch_add(chunk.len() as u64, Ordering::SeqCst) + chunk.len() as u64;
             if total > max_bytes {
                 limit_exceeded.store(true, Ordering::SeqCst);
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::Other,
-                    "upload_too_large",
-                ));
+                return Err(std::io::Error::other("upload_too_large"));
             }
             Ok(chunk)
         });

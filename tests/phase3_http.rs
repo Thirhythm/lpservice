@@ -17,13 +17,15 @@ use common::{
     PASSWORD,
 };
 
+type UploadRecord = (String, Vec<u8>, String);
+
 #[derive(Clone, Default)]
 struct FakeOpenList {
     files: Arc<Mutex<HashMap<String, Vec<Value>>>>,
     info: Arc<Mutex<HashMap<String, Value>>>,
     dirs: Arc<Mutex<Vec<Value>>>,
     search_results: Arc<Mutex<Vec<Value>>>,
-    uploads: Arc<Mutex<Vec<(String, Vec<u8>, String)>>>,
+    uploads: Arc<Mutex<Vec<UploadRecord>>>,
     calls: Arc<Mutex<Vec<String>>>,
 }
 

@@ -49,7 +49,7 @@ impl Harness {
 
     fn advance(&self, milliseconds: i64) {
         let mut clock = self.clock.lock().unwrap();
-        *clock = *clock + chrono::Duration::milliseconds(milliseconds);
+        *clock += chrono::Duration::milliseconds(milliseconds);
     }
 }
 

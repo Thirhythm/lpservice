@@ -421,13 +421,11 @@ impl AccountService {
         let connection = self.pool.get()?;
         let row = connection
             .query_row(
-                &format!(
-                    "SELECT u.id, u.username, u.email, u.role, u.status, u.banned_until,
-                            u.created_at, u.updated_at, s.expires_at
-                       FROM sessions s
-                       JOIN users u ON u.id = s.user_id
-                      WHERE s.token_hash = ?1"
-                ),
+                "SELECT u.id, u.username, u.email, u.role, u.status, u.banned_until,
+                        u.created_at, u.updated_at, s.expires_at
+                   FROM sessions s
+                   JOIN users u ON u.id = s.user_id
+                  WHERE s.token_hash = ?1",
                 rusqlite::params![&token_hash],
                 |row| {
                     let user = user_from_row(row)?.into_account_user();
