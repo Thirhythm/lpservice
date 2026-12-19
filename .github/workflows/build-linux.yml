@@ -1,0 +1,43 @@
+name: Build Linux x86_64
+
+on:
+  push:
+    tags:
+      - '**'
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install musl toolchain
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: x86_64-unknown-linux-musl
+
+      - name: Build release binary
+        run: cargo build --release --locked --target x86_64-unknown-linux-musl
+
+      - name: Package
+        run: |
+          cd target/x86_64-unknown-linux-musl/release
+          tar -czf lpservice-linux-x86_64.tar.gz lpservice
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: lpservice-linux-x86_64-${{ github.ref_name }}
+          path: target/x86_64-unknown-linux-musl/release/lpservice-linux-x86_64.tar.gz
