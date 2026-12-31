@@ -4,6 +4,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { openDatabase } from "../src/database.js";
 import {
+  CODE_TTL_MINUTES,
   MAX_ATTEMPTS,
   RESEND_INTERVAL_SECONDS,
   VerificationError,
@@ -103,6 +104,58 @@ test("codes expire and wrong attempts are limited", async (t) => {
   assert.throws(
     () => harness.verification.assertCode("register", "carol@163.com", carolCode),
     expectError("code_expired"),
+  );
+});
+
+test("registration and email-change codes stay silent for existing addresses", async (t) => {
+  const harness = createHarness(["taken@qq.com"]);
+  t.after(() => harness.close());
+
+  const expected = {
+    ok: true,
+    retryAfterSeconds: RESEND_INTERVAL_SECONDS,
+    expiresInSeconds: CODE_TTL_MINUTES * 60,
+  };
+  const registerResult = await harness.verification.requestRegistrationCode({
+    email: "taken@qq.com",
+  });
+  assert.deepEqual(registerResult, expected);
+  const changeResult = await harness.verification.requestEmailChangeCode({
+    email: "taken@qq.com",
+  });
+  assert.deepEqual(changeResult, expected);
+  assert.equal(harness.mail.sent.length, 0);
+  assert.throws(
+    () => harness.verification.assertCode("register", "taken@qq.com", "123456"),
+    expectError("code_not_found"),
+  );
+  assert.throws(
+    () => harness.verification.assertCode("email-change", "taken@qq.com", "123456"),
+    expectError("code_not_found"),
+  );
+});
+
+test("verification code hashes are bound to the configured secret", async (t) => {
+  const db = openDatabase(":memory:");
+  t.after(() => db.close());
+  const mail = new FakeMailSender();
+  const create = (secret: string) =>
+    new VerificationService({
+      db,
+      mail,
+      emailExists: () => false,
+      secret,
+    });
+
+  await create("secret-a").requestRegistrationCode({ email: "alice@qq.com" });
+  const code = mail.lastCode("alice@qq.com");
+  assert.throws(
+    () => create("secret-b").assertCode("register", "alice@qq.com", code),
+    expectError("invalid_code"),
+  );
+  assert.equal(
+    create("secret-a").assertCode("register", "alice@qq.com", code),
+    "alice@qq.com",
   );
 });
 

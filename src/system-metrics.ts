@@ -43,6 +43,7 @@ export interface SystemMetricsOptions {
   diskRoot: string;
   cpuSampleMs?: number;
   now?: () => Date;
+  cacheTtlMs?: number;
 }
 
 interface CpuSnapshot {
@@ -50,18 +51,47 @@ interface CpuSnapshot {
   total: number;
 }
 
+interface CachedMetrics {
+  value: SystemMetrics;
+  expiresAt: number;
+}
+
 export class SystemMetricsService {
   private readonly diskRoot: string;
   private readonly cpuSampleMs: number;
   private readonly now: () => Date;
+  private readonly cacheTtlMs: number;
+  private cached?: CachedMetrics;
+  private inflight?: Promise<SystemMetrics>;
 
   constructor(options: SystemMetricsOptions) {
     this.diskRoot = options.diskRoot;
     this.cpuSampleMs = options.cpuSampleMs ?? 120;
     this.now = options.now ?? (() => new Date());
+    this.cacheTtlMs = options.cacheTtlMs ?? 2000;
   }
 
   async get(): Promise<SystemMetrics> {
+    if (this.cacheTtlMs > 0 && this.cached && this.now().getTime() < this.cached.expiresAt) {
+      return this.cached.value;
+    }
+    if (this.inflight) return this.inflight;
+
+    const task = this.sample()
+      .then((value) => {
+        if (this.cacheTtlMs > 0) {
+          this.cached = { value, expiresAt: this.now().getTime() + this.cacheTtlMs };
+        }
+        return value;
+      })
+      .finally(() => {
+        if (this.inflight === task) this.inflight = undefined;
+      });
+    this.inflight = task;
+    return task;
+  }
+
+  private async sample(): Promise<SystemMetrics> {
     const [cpu, disk] = await Promise.all([this.sampleCpu(), this.readDisk()]);
     const memory = this.readMemory();
 

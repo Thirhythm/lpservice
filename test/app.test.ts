@@ -1,14 +1,17 @@
 process.env.LOG_LEVEL = "silent";
 
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { Readable } from "node:stream";
 import test from "node:test";
 import { buildApp } from "../src/app.js";
 import { AccountService } from "../src/accounts.js";
 import { ChartRegistry } from "../src/chart-registry.js";
 import { ChartService } from "../src/charts.js";
+import { CloudJobService } from "../src/cloud-jobs.js";
 import { CloudService } from "../src/cloud.js";
 import type { Config } from "../src/config.js";
 import { openDatabase } from "../src/database.js";
@@ -16,6 +19,7 @@ import { HashCache } from "../src/hash.js";
 import { MailService } from "../src/mails.js";
 import { ServiceStateStore } from "../src/service-state.js";
 import { Sha256Service } from "../src/sha256.js";
+import { Sha256JobService, type Sha256JobView } from "../src/sha256-jobs.js";
 import { ALLOWED_EMAIL_DOMAINS } from "../src/validation.js";
 import { VerificationService } from "../src/verification.js";
 import { fakeMail } from "./fake-mail.js";
@@ -28,6 +32,7 @@ const HELLO_SHA256 = "b94d27b9934d3e08a52e52d7da7dabfac484efe37a5380ee9088f7ace2
 interface HarnessOptions {
   objects?: Array<{ path: string; data: string; modified?: string }>;
   publicUrl?: string;
+  streamIdleTimeoutMs?: number;
 }
 
 async function createHarness(options: HarnessOptions = {}) {
@@ -38,6 +43,7 @@ async function createHarness(options: HarnessOptions = {}) {
     port: 3000,
     host: "127.0.0.1",
     apiKey: API_KEY,
+    trustProxy: "127.0.0.1",
     storage: {
       namespace: "tester",
       bucket: "lpservice",
@@ -51,7 +57,6 @@ async function createHarness(options: HarnessOptions = {}) {
     },
     accounts: {
       dbPath: path.join(directory, "data", "accounts.db"),
-      adminEmails: new Set<string>(),
       superAdminEmails: new Set<string>(),
       tokenTtlDays: 30,
     },
@@ -61,6 +66,10 @@ async function createHarness(options: HarnessOptions = {}) {
     hashCachePath: cachePath,
     sha256Concurrency: 2,
     metricsDiskRoot: directory,
+    streamIdleTimeoutMs: options.streamIdleTimeoutMs ?? 60_000,
+    listCacheTtlMs: 10_000,
+    authRateLimit: { windowSeconds: 60, maxRequests: 10_000 },
+    codeRateLimit: { windowSeconds: 60, maxRequests: 10_000 },
   };
 
   const storage = new FakeStorage("https://pan.example.com");
@@ -70,10 +79,14 @@ async function createHarness(options: HarnessOptions = {}) {
   const cache = new HashCache(cachePath);
   await cache.load();
   const sha256 = new Sha256Service({ cache, storage, concurrency: 2 });
+  const sha256Jobs = new Sha256JobService({
+    storage,
+    sha256,
+    basePath: config.storage.basePath,
+  });
   const db = openDatabase(config.accounts.dbPath);
   const accounts = new AccountService({
     db,
-    adminEmails: config.accounts.adminEmails,
     superAdminEmails: config.accounts.superAdminEmails,
     tokenTtlDays: config.accounts.tokenTtlDays,
     allowedEmailDomains: new Set([...ALLOWED_EMAIL_DOMAINS, "example.com"]),
@@ -86,11 +99,17 @@ async function createHarness(options: HarnessOptions = {}) {
   });
   const mails = new MailService({ db });
   const registry = new ChartRegistry({ db });
+  const jobs = new CloudJobService({
+    db,
+    storage,
+    basePath: config.storage.basePath,
+    chartTracker: registry,
+  });
   const cloud = new CloudService({
     storage,
     basePath: config.storage.basePath,
     uploadMaxBytes: config.cloud.uploadMaxBytes,
-    chartTracker: registry,
+    jobs,
   });
   const charts = new ChartService({
     storage,
@@ -103,6 +122,7 @@ async function createHarness(options: HarnessOptions = {}) {
     config,
     storage,
     sha256,
+    sha256Jobs,
     accounts,
     verification,
     mails,
@@ -114,9 +134,13 @@ async function createHarness(options: HarnessOptions = {}) {
   return {
     app,
     storage,
+    serviceState,
     cache,
     cachePath,
+    sha256Jobs,
     async close() {
+      await jobs.whenIdle();
+      await sha256Jobs.whenIdle();
       await app.close();
       db.close();
       await rm(directory, { recursive: true, force: true });
@@ -146,6 +170,25 @@ test("health is public and API endpoints require the key", async (t) => {
   assert.equal(wrong.statusCode, 401);
 });
 
+test("API routes without a declared access policy fail closed", async (t) => {
+  const harness = await createHarness();
+  t.after(() => harness.close());
+
+  harness.app.get("/api/unconfigured", async () => ({ ok: true }));
+
+  const response = await harness.app.inject({
+    method: "GET",
+    url: "/api/unconfigured",
+    headers: { "x-api-key": API_KEY },
+  });
+  assert.equal(response.statusCode, 401);
+  assert.equal(response.headers["www-authenticate"], 'Bearer realm="lpservice"');
+  assert.deepEqual(response.json(), {
+    error: "unauthorized",
+    message: "missing or invalid API key",
+  });
+});
+
 test("account auth endpoints are public; other API endpoints require the key", async (t) => {
   const harness = await createHarness();
   t.after(() => harness.close());
@@ -156,7 +199,14 @@ test("account auth endpoints are public; other API endpoints require the key", a
     payload: { username: "alice", email: "alice@example.com", password: PASSWORD },
   });
   assert.equal(missingCode.statusCode, 400);
-  assert.equal((missingCode.json() as { error: string }).error, "invalid_code");
+  const missingCodeBody = missingCode.json() as {
+    statusCode: number;
+    error: string;
+    message: string;
+  };
+  assert.equal(missingCodeBody.statusCode, 400);
+  assert.equal(missingCodeBody.error, "Bad Request");
+  assert.match(missingCodeBody.message, /code/);
 
   const loginWithoutKey = await harness.app.inject({
     method: "POST",
@@ -361,6 +411,150 @@ test("/d/ proxies object downloads and forwards ranges", async (t) => {
   assert.equal(missing.statusCode, 404);
 });
 
+test("/d/ terminates a download whose upstream stream stalls", async (t) => {
+  const harness = await createHarness({
+    objects: [{ path: "/SongPackages/Sympathy/hello.txt", data: "hello world" }],
+    streamIdleTimeoutMs: 30,
+  });
+  t.after(() => harness.close());
+
+  const stalled = new Readable({ read() {} });
+  stalled.push(Buffer.from("hello"));
+  harness.storage.download = async () => ({
+    status: 200,
+    contentLength: "11",
+    contentType: "application/octet-stream",
+    body: stalled,
+  });
+
+  let abortedSignal = false;
+  const originalDownload = harness.storage.download;
+  harness.storage.download = async (storagePath, options) => {
+    options?.signal?.addEventListener("abort", () => {
+      abortedSignal = true;
+    });
+    return originalDownload(storagePath, options);
+  };
+
+  const outcome = await Promise.race([
+    harness.app
+      .inject({ method: "GET", url: "/d/SongPackages/Sympathy/hello.txt" })
+      .then(
+        (response) => ({ kind: "response" as const, response }),
+        (error: unknown) => ({ kind: "error" as const, error }),
+      ),
+    new Promise<{ kind: "timeout" }>((resolve) => {
+      setTimeout(() => resolve({ kind: "timeout" }), 2000);
+    }),
+  ]);
+
+  assert.notEqual(outcome.kind, "timeout");
+  assert.equal(abortedSignal, true);
+  if (outcome.kind === "response") {
+    assert.notEqual(outcome.response.statusCode, 200);
+  }
+});
+
+test("/d/ rejects dot segments with 400 instead of 500", async (t) => {
+  const harness = await createHarness({
+    objects: [{ path: "/SongPackages/Sympathy/hello.txt", data: "hello world" }],
+  });
+  t.after(() => harness.close());
+
+  for (const url of ["/d/..%2Fetc", "/d/%2e%2e%2Fetc", "/d/foo/%2e%2e%2F..%2Fetc"]) {
+    const response = await harness.app.inject({ method: "GET", url });
+    assert.equal(response.statusCode, 400, url);
+    const body = response.json() as { error: string; message: string };
+    assert.equal(body.error, "storage_error");
+    assert.equal(body.message, "invalid download path");
+  }
+});
+
+test("/d/ only serves objects under /SongPackages", async (t) => {
+  const harness = await createHarness({
+    objects: [
+      { path: "/SongPackages/Sympathy/hello.txt", data: "hello world" },
+      { path: "/other/file.txt", data: "secret" },
+      { path: "/SongPackages/Pending/song.lpz", data: "pending" },
+    ],
+  });
+  t.after(() => harness.close());
+
+  for (const url of ["/d/other/file.txt", "/d/SongPackages", "/d/SongPackages/"]) {
+    const response = await harness.app.inject({ method: "GET", url });
+    assert.equal(response.statusCode, 404, url);
+    assert.deepEqual(response.json(), { error: "not_found", message: "file not found" });
+  }
+
+  const pending = await harness.app.inject({
+    method: "GET",
+    url: "/d/SongPackages/Pending/song.lpz",
+  });
+  assert.equal(pending.statusCode, 200, pending.body);
+  assert.equal(pending.body, "pending");
+});
+
+test("/d/ returns 503 while maintenance mode is enabled", async (t) => {
+  const harness = await createHarness({
+    objects: [{ path: "/SongPackages/Sympathy/hello.txt", data: "hello world" }],
+  });
+  t.after(() => harness.close());
+  harness.serviceState.setMode("maintenance");
+
+  const response = await harness.app.inject({
+    method: "GET",
+    url: "/d/SongPackages/Sympathy/hello.txt",
+  });
+  assert.equal(response.statusCode, 503);
+  assert.equal(response.headers["cache-control"], "no-store");
+  assert.deepEqual(response.json(), {
+    error: "service_maintenance",
+    message: "service is under maintenance",
+  });
+});
+
+test("/d/ serves chart paths inside /SongPackages with headers and ranges", async (t) => {
+  const harness = await createHarness({
+    objects: [
+      {
+        path: "/SongPackages/Pending/song.lpz",
+        data: "pending-chart-data",
+        modified: "2026-01-02T00:00:00.000Z",
+      },
+      {
+        path: "/SongPackages/Album/album.zip",
+        data: "album-chart-data",
+        modified: "2026-01-03T00:00:00.000Z",
+      },
+    ],
+  });
+  t.after(() => harness.close());
+
+  const full = await harness.app.inject({
+    method: "GET",
+    url: "/d/SongPackages/Pending/song.lpz",
+  });
+  assert.equal(full.statusCode, 200, full.body);
+  assert.equal(full.body, "pending-chart-data");
+  assert.equal(full.headers["content-type"], "application/octet-stream");
+  assert.equal(full.headers["content-length"], "18");
+  assert.equal(full.headers["accept-ranges"], "bytes");
+  assert.equal(full.headers["content-disposition"], undefined);
+  assert.equal(full.headers.etag, '"fake-etag"');
+  assert.equal(full.headers["last-modified"], "2026-01-02T00:00:00.000Z");
+  assert.equal(full.headers["cache-control"], "private, max-age=0");
+
+  const ranged = await harness.app.inject({
+    method: "GET",
+    url: "/d/SongPackages/Album/album.zip",
+    headers: { range: "bytes=0-4" },
+  });
+  assert.equal(ranged.statusCode, 206, ranged.body);
+  assert.equal(ranged.body, "album");
+  assert.equal(ranged.headers["content-range"], "bytes 0-4/16");
+  assert.equal(ranged.headers["content-length"], "5");
+});
+
 test("missing or unknown module returns 400 and lists valid values", async (t) => {
   const harness = await createHarness();
   t.after(() => harness.close());
@@ -371,7 +565,29 @@ test("missing or unknown module returns 400 and lists valid values", async (t) =
     headers: { "x-api-key": API_KEY },
   });
   assert.equal(missing.statusCode, 400);
-  assert.match(missing.json<{ message: string }>().message, /module is required/);
+  const missingBody = missing.json() as {
+    statusCode: number;
+    error: string;
+    message: string;
+  };
+  assert.equal(missingBody.statusCode, 400);
+  assert.equal(missingBody.error, "Bad Request");
+  assert.match(missingBody.message, /module/);
+
+  const missingJobModule = await harness.app.inject({
+    method: "POST",
+    url: "/api/sha256/jobs",
+    headers: { "x-api-key": API_KEY },
+  });
+  assert.equal(missingJobModule.statusCode, 400);
+  const missingJobBody = missingJobModule.json() as {
+    statusCode: number;
+    error: string;
+    message: string;
+  };
+  assert.equal(missingJobBody.statusCode, 400);
+  assert.equal(missingJobBody.error, "Bad Request");
+  assert.match(missingJobBody.message, /module/);
 
   const invalid = await harness.app.inject({
     method: "GET",
@@ -456,19 +672,29 @@ test("sha256 reuses the cache when size and modified time are unchanged", async 
   );
 });
 
-test("sha256 returns 502 when the file cannot be read", async (t) => {
+test("sha256 isolates per-file failures and keeps cached successes", async (t) => {
   const harness = await createHarness({
     objects: [
       {
-        path: "/SongPackages/Sympathy/missing.zip",
+        path: "/SongPackages/Sympathy/a.zip",
         data: "hello world",
+        modified: "2026-01-01T00:00:00Z",
+      },
+      {
+        path: "/SongPackages/Sympathy/missing.zip",
+        data: "hello",
         modified: "2026-01-01T00:00:00Z",
       },
     ],
   });
   t.after(() => harness.close());
-  harness.storage.download = async () => {
-    throw new Error("storage offline");
+
+  const downloads: string[] = [];
+  const originalDownload = harness.storage.download.bind(harness.storage);
+  harness.storage.download = async (storagePath, options) => {
+    downloads.push(storagePath);
+    if (storagePath.endsWith("/missing.zip")) throw new Error("storage offline");
+    return originalDownload(storagePath, options);
   };
 
   const response = await harness.app.inject({
@@ -477,8 +703,328 @@ test("sha256 returns 502 when the file cannot be read", async (t) => {
     headers: { "x-api-key": API_KEY },
   });
 
-  assert.equal(response.statusCode, 502);
-  const body = response.json() as { error: string; message: string };
-  assert.equal(body.error, "hash_failed");
-  assert.match(body.message, /missing\.zip/);
+  assert.equal(response.statusCode, 200);
+  const body = response.json() as {
+    module: string;
+    files: Array<{
+      name: string;
+      path: string;
+      size: number;
+      modified: string;
+      sha256: string;
+      error?: string;
+    }>;
+  };
+  assert.equal(body.module, "sympathy");
+  assert.deepEqual(
+    body.files.map((file) => file.name),
+    ["a.zip", "missing.zip"],
+  );
+  const success = body.files[0]!;
+  assert.equal(success.path, "SongPackages/Sympathy/a.zip");
+  assert.equal(success.sha256, HELLO_SHA256);
+  assert.equal("error" in success, false);
+  const failed = body.files[1]!;
+  assert.equal(failed.name, "missing.zip");
+  assert.equal(failed.sha256, "");
+  assert.equal(typeof failed.error, "string");
+  assert.match(failed.error ?? "", /missing\.zip/);
+  assert.deepEqual(downloads, [
+    "/SongPackages/Sympathy/a.zip",
+    "/SongPackages/Sympathy/missing.zip",
+  ]);
+
+  const persisted = JSON.parse(await readFile(harness.cachePath, "utf8")) as {
+    entries: Record<string, { sha256: string }>;
+  };
+  assert.equal(persisted.entries["/SongPackages/Sympathy/a.zip"]?.sha256, HELLO_SHA256);
+  assert.equal(persisted.entries["/SongPackages/Sympathy/missing.zip"], undefined);
+
+  const second = await harness.app.inject({
+    method: "GET",
+    url: "/api/sha256?module=sympathy",
+    headers: { "x-api-key": API_KEY },
+  });
+  assert.equal(second.statusCode, 200);
+  const secondBody = second.json() as typeof body;
+  assert.equal(secondBody.files[0]?.sha256, HELLO_SHA256);
+  assert.equal(secondBody.files[1]?.sha256, "");
+  assert.equal(typeof secondBody.files[1]?.error, "string");
+  assert.deepEqual(downloads, [
+    "/SongPackages/Sympathy/a.zip",
+    "/SongPackages/Sympathy/missing.zip",
+    "/SongPackages/Sympathy/missing.zip",
+  ]);
 });
+
+test("sha256 job refreshes the cache asynchronously and serves it afterwards", async (t) => {
+  const harness = await createHarness({
+    objects: [
+      {
+        path: "/SongPackages/Sympathy/a.zip",
+        data: "hello world",
+        modified: "2026-01-01T00:00:00Z",
+      },
+      {
+        path: "/SongPackages/Sympathy/b.zip",
+        data: "bb",
+        modified: "2026-01-01T00:00:00Z",
+      },
+    ],
+  });
+  t.after(() => harness.close());
+
+  const downloads: string[] = [];
+  const originalDownload = harness.storage.download.bind(harness.storage);
+  harness.storage.download = async (storagePath, options) => {
+    downloads.push(storagePath);
+    return originalDownload(storagePath, options);
+  };
+
+  const created = await harness.app.inject({
+    method: "POST",
+    url: "/api/sha256/jobs?module=sympathy",
+    headers: { "x-api-key": API_KEY },
+  });
+  assert.equal(created.statusCode, 202, created.body);
+  const job = (created.json() as { job: Sha256JobView }).job;
+  assert.equal(job.module, "sympathy");
+  assert.equal(job.status, "pending");
+  assert.equal(job.total, 0);
+  assert.equal(job.processed, 0);
+  assert.equal(job.succeeded, 0);
+  assert.equal(job.failed, 0);
+  assert.equal(job.error, null);
+  assert.equal(job.startedAt, null);
+  assert.equal(job.finishedAt, null);
+  assert.equal(typeof job.id, "string");
+  assert.equal(typeof job.createdAt, "string");
+
+  const finished = await pollSha256Job(harness.app, job.id);
+  assert.equal(finished.status, "completed");
+  assert.equal(finished.total, 2);
+  assert.equal(finished.processed, 2);
+  assert.equal(finished.succeeded, 2);
+  assert.equal(finished.failed, 0);
+  assert.equal(finished.error, null);
+  assert.equal(typeof finished.startedAt, "string");
+  assert.equal(typeof finished.finishedAt, "string");
+  assert.equal(downloads.length, 2);
+
+  const listing = await harness.app.inject({
+    method: "GET",
+    url: "/api/sha256?module=sympathy",
+    headers: { "x-api-key": API_KEY },
+  });
+  assert.equal(listing.statusCode, 200);
+  const files = (listing.json() as { files: Array<{ name: string; sha256: string }> }).files;
+  assert.deepEqual(
+    files.map((file) => [file.name, file.sha256]),
+    [
+      ["a.zip", HELLO_SHA256],
+      ["b.zip", sha256Hex("bb")],
+    ],
+  );
+  assert.equal(downloads.length, 2);
+});
+
+test("sha256 job reuses the active job while running", async (t) => {
+  const harness = await createHarness({
+    objects: [
+      {
+        path: "/SongPackages/Sympathy/a.zip",
+        data: "hello world",
+        modified: "2026-01-01T00:00:00Z",
+      },
+    ],
+  });
+  let release = () => {};
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  let entered = () => {};
+  const enteredPromise = new Promise<void>((resolve) => {
+    entered = resolve;
+  });
+  const originalDownload = harness.storage.download.bind(harness.storage);
+  harness.storage.download = async (storagePath, options) => {
+    entered();
+    await gate;
+    return originalDownload(storagePath, options);
+  };
+  t.after(async () => {
+    release();
+    await harness.close();
+  });
+
+  const first = await harness.app.inject({
+    method: "POST",
+    url: "/api/sha256/jobs?module=sympathy",
+    headers: { "x-api-key": API_KEY },
+  });
+  assert.equal(first.statusCode, 202);
+  const firstJob = (first.json() as { job: Sha256JobView }).job;
+  await enteredPromise;
+
+  const second = await harness.app.inject({
+    method: "POST",
+    url: "/api/sha256/jobs?module=sympathy",
+    headers: { "x-api-key": API_KEY },
+  });
+  assert.equal(second.statusCode, 202);
+  const secondJob = (second.json() as { job: Sha256JobView }).job;
+  assert.equal(secondJob.id, firstJob.id);
+  assert.equal(secondJob.status, "running");
+
+  release();
+  const finished = await pollSha256Job(harness.app, firstJob.id);
+  assert.equal(finished.status, "completed");
+  assert.equal(finished.succeeded, 1);
+});
+
+test("sha256 job completes with per-file failures counted", async (t) => {
+  const harness = await createHarness({
+    objects: [
+      {
+        path: "/SongPackages/Sympathy/a.zip",
+        data: "hello world",
+        modified: "2026-01-01T00:00:00Z",
+      },
+      {
+        path: "/SongPackages/Sympathy/b.zip",
+        data: "bb",
+        modified: "2026-01-01T00:00:00Z",
+      },
+    ],
+  });
+  t.after(() => harness.close());
+
+  const originalDownload = harness.storage.download.bind(harness.storage);
+  harness.storage.download = async (storagePath, options) => {
+    if (storagePath.endsWith("/b.zip")) throw new Error("storage offline");
+    return originalDownload(storagePath, options);
+  };
+
+  const created = await harness.app.inject({
+    method: "POST",
+    url: "/api/sha256/jobs?module=sympathy",
+    headers: { "x-api-key": API_KEY },
+  });
+  assert.equal(created.statusCode, 202);
+  const job = (created.json() as { job: Sha256JobView }).job;
+  const finished = await pollSha256Job(harness.app, job.id);
+  assert.equal(finished.status, "completed");
+  assert.equal(finished.total, 2);
+  assert.equal(finished.processed, 2);
+  assert.equal(finished.succeeded, 1);
+  assert.equal(finished.failed, 1);
+  assert.equal(finished.error, null);
+});
+
+test("sha256 job fails when the module cannot be listed", async (t) => {
+  const harness = await createHarness();
+  t.after(() => harness.close());
+  harness.storage.listFiles = async () => {
+    throw new Error("listing unavailable");
+  };
+
+  const created = await harness.app.inject({
+    method: "POST",
+    url: "/api/sha256/jobs?module=sympathy",
+    headers: { "x-api-key": API_KEY },
+  });
+  assert.equal(created.statusCode, 202);
+  const job = (created.json() as { job: Sha256JobView }).job;
+  const finished = await pollSha256Job(harness.app, job.id);
+  assert.equal(finished.status, "failed");
+  assert.equal(finished.error, "listing unavailable");
+  assert.equal(finished.total, 0);
+  assert.equal(finished.processed, 0);
+  assert.equal(typeof finished.finishedAt, "string");
+});
+
+test("sha256 job API enforces access, validation, maintenance and not-found", async (t) => {
+  const harness = await createHarness({
+    objects: [{ path: "/SongPackages/Sympathy/a.zip", data: "hello world" }],
+  });
+  t.after(() => harness.close());
+
+  const missingKey = await harness.app.inject({
+    method: "POST",
+    url: "/api/sha256/jobs?module=sympathy",
+  });
+  assert.equal(missingKey.statusCode, 401);
+
+  const wrongKey = await harness.app.inject({
+    method: "POST",
+    url: "/api/sha256/jobs?module=sympathy",
+    headers: { "x-api-key": "wrong-key" },
+  });
+  assert.equal(wrongKey.statusCode, 401);
+
+  const missingIdKey = await harness.app.inject({
+    method: "GET",
+    url: "/api/sha256/jobs/00000000-0000-0000-0000-000000000000",
+  });
+  assert.equal(missingIdKey.statusCode, 401);
+
+  const invalidModule = await harness.app.inject({
+    method: "POST",
+    url: "/api/sha256/jobs?module=other",
+    headers: { "x-api-key": API_KEY },
+  });
+  assert.equal(invalidModule.statusCode, 400);
+  assert.equal((invalidModule.json() as { error: string }).error, "invalid_module");
+
+  const unknownJob = await harness.app.inject({
+    method: "GET",
+    url: "/api/sha256/jobs/00000000-0000-0000-0000-000000000000",
+    headers: { "x-api-key": API_KEY },
+  });
+  assert.equal(unknownJob.statusCode, 404);
+  const unknownBody = unknownJob.json() as { error: string; message: string };
+  assert.equal(unknownBody.error, "not_found");
+  assert.equal(typeof unknownBody.message, "string");
+
+  harness.serviceState.setMode("maintenance");
+
+  const maintenancePost = await harness.app.inject({
+    method: "POST",
+    url: "/api/sha256/jobs?module=sympathy",
+    headers: { "x-api-key": API_KEY },
+  });
+  assert.equal(maintenancePost.statusCode, 503);
+
+  const maintenanceGet = await harness.app.inject({
+    method: "GET",
+    url: "/api/sha256/jobs/00000000-0000-0000-0000-000000000000",
+    headers: { "x-api-key": API_KEY },
+  });
+  assert.equal(maintenanceGet.statusCode, 503);
+});
+
+async function pollSha256Job(
+  app: Awaited<ReturnType<typeof createHarness>>["app"],
+  id: string,
+  timeoutMs = 2000,
+): Promise<Sha256JobView> {
+  const deadline = Date.now() + timeoutMs;
+  while (true) {
+    const response = await app.inject({
+      method: "GET",
+      url: `/api/sha256/jobs/${id}`,
+      headers: { "x-api-key": API_KEY },
+    });
+    assert.equal(response.statusCode, 200, response.body);
+    const job = (response.json() as { job: Sha256JobView }).job;
+    if (job.status === "completed" || job.status === "failed") return job;
+    if (Date.now() > deadline) {
+      throw new Error(`sha256 job did not finish in time: ${JSON.stringify(job)}`);
+    }
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+}
+
+function sha256Hex(data: string): string {
+  return createHash("sha256").update(data, "utf8").digest("hex");
+}

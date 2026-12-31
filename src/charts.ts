@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { ChartPackageError, readChartMetadata, readChartMetadataFromReader } from "./chart-package.js";
 import type { ChartRegistry, ChartStatus } from "./chart-registry.js";
+import { AppError } from "./errors.js";
 import {
   buildDownloadUrl,
   cloudDisplayPath,
@@ -15,6 +16,7 @@ import {
   resolveCloudStoragePath,
 } from "./paths.js";
 import { StorageError, type StorageBackend } from "./storage.js";
+import { withIdleTimeout } from "./stream-watchdog.js";
 import { normalizeUsername } from "./validation.js";
 
 const CHART_ROOT_STATUS = {
@@ -39,23 +41,30 @@ export interface ChartServiceOptions {
   registry: ChartRegistry;
   basePath: string;
   uploadMaxBytes: number;
+  streamIdleTimeoutMs?: number;
   now?: () => Date;
 }
 
+export interface ChartAccount {
+  id: string;
+  username: string;
+}
+
 export interface ChartUploadParams {
+  userId: string;
   username: string;
   name?: unknown;
   length?: number;
   source: Readable;
 }
 
-export class ChartError extends Error {
+export class ChartError extends AppError {
   constructor(
-    readonly statusCode: number,
-    readonly code: string,
+    statusCode: number,
+    code: string,
     message: string,
   ) {
-    super(message);
+    super(statusCode, code, message);
     this.name = "ChartError";
   }
 }
@@ -71,6 +80,7 @@ export class ChartService {
   private readonly registry: ChartRegistry;
   private readonly basePath: string;
   private readonly uploadMaxBytes: number;
+  private readonly streamIdleTimeoutMs: number;
   private readonly now: () => Date;
   private readonly roots: ChartRoot[];
 
@@ -79,6 +89,7 @@ export class ChartService {
     this.registry = options.registry;
     this.basePath = options.basePath;
     this.uploadMaxBytes = options.uploadMaxBytes;
+    this.streamIdleTimeoutMs = options.streamIdleTimeoutMs ?? 60_000;
     this.now = options.now ?? (() => new Date());
     this.roots = (Object.keys(CHART_ROOT_STATUS) as ChartRoot["name"][]).map((name) => ({
       name,
@@ -88,10 +99,10 @@ export class ChartService {
   }
 
   async listMine(
-    username: string,
+    user: Pick<ChartAccount, "id">,
     siteUrlOverride?: string,
   ): Promise<{ charts: ChartRecord[]; skipped: number }> {
-    const records = this.registry.listByCreator(username);
+    const records = this.registry.listByOwner(user.id);
     const siteUrl = siteUrlOverride ?? (await this.storage.getSiteUrl());
 
     const charts: ChartRecord[] = records.map((record) => ({
@@ -134,7 +145,12 @@ export class ChartService {
     try {
       tempDirectory = await mkdtemp(path.join(tmpdir(), "lpservice-chart-"));
       const tempFile = path.join(tempDirectory, "package.lpz");
-      const received = await writeUpload(params.source, tempFile, this.uploadMaxBytes);
+      const received = await writeUpload(
+        params.source,
+        tempFile,
+        this.uploadMaxBytes,
+        this.streamIdleTimeoutMs,
+      );
       if (received !== length) {
         throw new ChartError(400, "length_mismatch", "上传的数据长度与 Content-Length 不一致");
       }
@@ -163,6 +179,7 @@ export class ChartService {
         name: targetName,
         title,
         creator: metadata.creator,
+        ownerId: params.userId,
         size: received,
         modified: this.now().toISOString(),
         status: "pending",
@@ -182,7 +199,7 @@ export class ChartService {
     }
   }
 
-  async remove(username: string, body: unknown): Promise<{ ok: true; path: string }> {
+  async remove(user: ChartAccount, body: unknown): Promise<{ ok: true; path: string }> {
     const input = requireObject(body);
     if (typeof input.path !== "string" || input.path.trim() === "") {
       throw new ChartError(400, "invalid_input", "缺少谱面路径");
@@ -204,7 +221,10 @@ export class ChartService {
     const displayPath = this.display(full);
     const record = this.registry.findByPath(displayPath);
     if (record) {
-      if (normalizeUsername(record.creator) !== normalizeUsername(username)) {
+      const owned = record.ownerId !== null
+        ? record.ownerId === user.id
+        : normalizeUsername(record.creator) === normalizeUsername(user.username);
+      if (!owned) {
         throw new ChartError(403, "forbidden", "只能删除自己上传的谱面");
       }
       await this.storage.remove(parentStoragePath(full), [name]);
@@ -228,7 +248,7 @@ export class ChartService {
       }
       throw new ChartError(403, "forbidden", "无法验证谱面作者，不能删除");
     }
-    if (creator === "" || normalizeUsername(creator) !== normalizeUsername(username)) {
+    if (creator === "" || normalizeUsername(creator) !== normalizeUsername(user.username)) {
       throw new ChartError(403, "forbidden", "只能删除自己上传的谱面");
     }
 
@@ -277,17 +297,27 @@ async function readMetadata(filePath: string) {
   }
 }
 
-async function writeUpload(source: Readable, filePath: string, maxBytes: number): Promise<number> {
+async function writeUpload(
+  source: Readable,
+  filePath: string,
+  maxBytes: number,
+  streamIdleTimeoutMs: number,
+): Promise<number> {
   const handle = await open(filePath, "w");
   let received = 0;
+  const watched = withIdleTimeout(source, {
+    timeoutMs: streamIdleTimeoutMs,
+    createError: () => new ChartError(408, "transfer_timeout", "上传超时"),
+  });
   try {
-    for await (const chunk of source) {
+    for await (const chunk of watched) {
       const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk as Uint8Array);
       received += buffer.length;
       if (received > maxBytes) throw uploadTooLarge(maxBytes);
       await handle.write(buffer);
     }
   } finally {
+    if (watched !== source) watched.destroy();
     await handle.close();
   }
   return received;

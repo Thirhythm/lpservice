@@ -1,86 +1,129 @@
 import { timingSafeEqual } from "node:crypto";
 import type { FastifyReply, FastifyRequest } from "fastify";
 import type { AccountService } from "./accounts.js";
-import { hasRoleAtLeast } from "./roles.js";
+import {
+  appendSetCookie,
+  csrfCookie,
+  newCsrfToken,
+  parseCookies,
+  SESSION_COOKIE,
+  CSRF_COOKIE,
+} from "./cookies.js";
+import { hasRoleAtLeast, type AccountRole } from "./roles.js";
 import type { ServiceStateStore } from "./service-state.js";
 
-const PUBLIC_ACCOUNT_PATHS = new Set([
-  "/api/account/login",
-  "/api/account/register",
-  "/api/account/register/code",
-  "/api/account/password-reset",
-  "/api/account/password-reset/code",
-]);
-const STRICT_API_KEY_PATHS = new Set(["/api/download", "/api/sha256"]);
-// Any signed-in account may manage its own profile without the shared API key;
-// every other endpoint still relies on the key or a manager session.
-const SESSION_ACCOUNT_PATHS = new Set([
-  "/api/account/me",
-  "/api/account/password",
-  "/api/account/logout",
-  "/api/account/config",
-  "/api/account/email-change/code",
-]);
-// Ordinary users manage their own charts from the dashboard without the shared
-// API key; every chart operation is scoped to request.account.username.
-const CHART_SESSION_PATHS = new Set([
-  "/api/charts/mine",
-  "/api/charts/upload",
-  "/api/charts/remove",
-]);
+export type RouteAccess =
+  | { kind: "public" }
+  | { kind: "apiKey" }
+  | { kind: "session"; minRole?: AccountRole; allowUserWithoutKey?: boolean };
 
-export function createApiKeyGuard(apiKey: string, serviceState: ServiceStateStore) {
-  const expected = Buffer.from(apiKey, "utf8");
-
-  return async function apiKeyGuard(
-    request: FastifyRequest,
-    reply: FastifyReply,
-  ): Promise<void> {
-    if (serviceState.isMaintenance()) {
-      await reply
-        .code(503)
-        .header("Cache-Control", "no-store")
-        .send({ error: "service_maintenance", message: "service is under maintenance" });
-      return;
-    }
-
-    const candidate = readApiKey(request);
-    if (!candidate || !safeEqual(candidate, expected)) {
-      await sendUnauthorized(reply);
-    }
-  };
+declare module "fastify" {
+  interface FastifyContextConfig {
+    access?: RouteAccess;
+  }
 }
 
-// Every API request needs the shared key. The dashboard logs in through
-// /api/account/login (which cannot carry the key) and then acts as a manager,
-// so verified reviewer/admin/superadmin sessions are allowed without it.
-export function createGlobalApiKeyGuard(apiKey: string, accounts: AccountService) {
+export const PUBLIC_ACCESS: RouteAccess = { kind: "public" };
+export const API_KEY_ACCESS: RouteAccess = { kind: "apiKey" };
+
+export function sessionAccess(
+  options: { minRole?: AccountRole; allowUserWithoutKey?: boolean } = {},
+): RouteAccess {
+  return { kind: "session", ...options };
+}
+
+export function createAccessHook(
+  apiKey: string,
+  accounts: AccountService,
+  serviceState: ServiceStateStore,
+  tokenTtlSeconds: number,
+) {
   const expected = Buffer.from(apiKey, "utf8");
 
-  return async function globalApiKeyGuard(
+  return async function accessHook(
     request: FastifyRequest,
     reply: FastifyReply,
   ): Promise<void> {
     const pathname = request.url.split("?", 1)[0] ?? "";
     if (!pathname.startsWith("/api/")) return;
-    if (PUBLIC_ACCOUNT_PATHS.has(pathname) || STRICT_API_KEY_PATHS.has(pathname)) return;
 
-    const candidate = readApiKey(request);
-    if (candidate && safeEqual(candidate, expected)) return;
-
-    const token = parseBearerToken(request.headers.authorization);
-    const user = token ? accounts.authenticate(token) : undefined;
-    if (
-      user &&
-      (hasRoleAtLeast(user.role, "reviewer") ||
-        SESSION_ACCOUNT_PATHS.has(pathname) ||
-        CHART_SESSION_PATHS.has(pathname))
-    ) {
+    const access = request.routeOptions.config?.access;
+    if (!access) {
+      // Fail closed: an API route without a declared policy is never reachable.
+      await sendUnauthorized(reply, "missing or invalid API key");
       return;
     }
 
-    await sendUnauthorized(reply);
+    switch (access.kind) {
+      case "public":
+        return;
+      case "apiKey":
+        if (serviceState.isMaintenance()) {
+          await sendMaintenance(reply);
+          return;
+        }
+        if (!matchesApiKey(request, expected)) {
+          await sendUnauthorized(reply, "missing or invalid API key");
+        }
+        return;
+      case "session": {
+        const cookies = parseCookies(request.headers.cookie);
+        const bearer = parseBearerToken(request.headers.authorization);
+        const cookieToken = cookies[SESSION_COOKIE];
+        const token = bearer ?? cookieToken;
+        const fromCookie = !bearer && cookieToken !== undefined;
+        const user = token ? accounts.authenticate(token) : undefined;
+        if (!token || !user) {
+          await sendUnauthorized(reply, "missing or invalid account token");
+          return;
+        }
+        request.account = user;
+        request.accountToken = token;
+
+        if (fromCookie) {
+          const csrfValue = cookies[CSRF_COOKIE];
+          if (isUnsafeMethod(request.method)) {
+            const header = headerValue(request.headers["x-csrf-token"]);
+            if (!csrfValue || header === undefined || !safeEqualString(header, csrfValue)) {
+              await sendCsrfInvalid(reply);
+              return;
+            }
+          }
+          if (!csrfValue) {
+            appendSetCookie(
+              reply,
+              csrfCookie(newCsrfToken(), {
+                maxAge: tokenTtlSeconds,
+                secure: request.protocol === "https",
+              }),
+            );
+          }
+        }
+
+        if (serviceState.isMaintenance() && user.role === "user") {
+          await sendMaintenance(reply);
+          return;
+        }
+        const keyExempt =
+          access.allowUserWithoutKey === true || hasRoleAtLeast(user.role, "reviewer");
+        if (!keyExempt && !matchesApiKey(request, expected)) {
+          await sendUnauthorized(reply, "missing or invalid API key");
+          return;
+        }
+        if (access.minRole && !hasRoleAtLeast(user.role, access.minRole)) {
+          await reply
+            .code(403)
+            .send({ error: "forbidden", message: `${access.minRole} role or higher required` });
+        }
+        return;
+      }
+    }
   };
+}
+
+function matchesApiKey(request: FastifyRequest, expected: Buffer): boolean {
+  const candidate = readApiKey(request);
+  return candidate !== undefined && safeEqual(candidate, expected);
 }
 
 function readApiKey(request: FastifyRequest): string | undefined {
@@ -91,11 +134,43 @@ function readApiKey(request: FastifyRequest): string | undefined {
   return candidate || parseBearerToken(request.headers.authorization);
 }
 
-async function sendUnauthorized(reply: FastifyReply): Promise<void> {
+async function sendUnauthorized(reply: FastifyReply, message: string): Promise<void> {
   await reply
     .code(401)
     .header("WWW-Authenticate", 'Bearer realm="lpservice"')
-    .send({ error: "unauthorized", message: "missing or invalid API key" });
+    .send({ error: "unauthorized", message });
+}
+
+async function sendMaintenance(reply: FastifyReply): Promise<void> {
+  await reply
+    .code(503)
+    .header("Cache-Control", "no-store")
+    .send({ error: "service_maintenance", message: "service is under maintenance" });
+}
+
+async function sendCsrfInvalid(reply: FastifyReply): Promise<void> {
+  await reply
+    .code(403)
+    .header("Cache-Control", "no-store")
+    .send({ error: "csrf_invalid", message: "invalid or missing CSRF token" });
+}
+
+function isUnsafeMethod(method: string): boolean {
+  const upper = method.toUpperCase();
+  return upper !== "GET" && upper !== "HEAD" && upper !== "OPTIONS";
+}
+
+function headerValue(value: string | string[] | undefined): string | undefined {
+  if (typeof value === "string") return value;
+  if (Array.isArray(value)) return value[0];
+  return undefined;
+}
+
+function safeEqualString(candidate: string, expected: string): boolean {
+  const actual = Buffer.from(candidate, "utf8");
+  const target = Buffer.from(expected, "utf8");
+  if (actual.length !== target.length) return false;
+  return timingSafeEqual(actual, target);
 }
 
 export function parseBearerToken(value: string | string[] | undefined): string | undefined {

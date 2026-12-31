@@ -1,6 +1,7 @@
-import { createHash, randomInt, timingSafeEqual } from "node:crypto";
+import { createHmac, randomBytes, randomInt, timingSafeEqual } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import type { MailSender } from "./email.js";
+import { AppError } from "./errors.js";
 import {
   ALLOWED_EMAIL_DOMAINS,
   isAllowedEmailDomain,
@@ -24,6 +25,7 @@ export interface VerificationServiceOptions {
   mail?: MailSender;
   emailExists: (email: string) => boolean;
   allowedDomains?: ReadonlySet<string>;
+  secret?: string;
   now?: () => Date;
 }
 
@@ -33,14 +35,14 @@ export interface CodeRequestResult {
   expiresInSeconds: number;
 }
 
-export class VerificationError extends Error {
+export class VerificationError extends AppError {
   constructor(
-    readonly statusCode: number,
-    readonly code: string,
+    statusCode: number,
+    code: string,
     message: string,
-    readonly details?: Record<string, unknown>,
+    details?: Record<string, unknown>,
   ) {
-    super(message);
+    super(statusCode, code, message, details);
     this.name = "VerificationError";
   }
 }
@@ -57,6 +59,7 @@ export class VerificationService {
   private readonly mail: MailSender | undefined;
   private readonly emailExists: (email: string) => boolean;
   private readonly allowedDomains: ReadonlySet<string>;
+  private readonly secret: string;
   private readonly now: () => Date;
 
   constructor(options: VerificationServiceOptions) {
@@ -64,6 +67,7 @@ export class VerificationService {
     this.mail = options.mail;
     this.emailExists = options.emailExists;
     this.allowedDomains = options.allowedDomains ?? ALLOWED_EMAIL_DOMAINS;
+    this.secret = options.secret ?? randomBytes(32).toString("hex");
     this.now = options.now ?? (() => new Date());
   }
 
@@ -82,9 +86,7 @@ export class VerificationService {
         "仅支持主流邮箱提供商的地址注册",
       );
     }
-    if (this.emailExists(email)) {
-      throw new VerificationError(409, "account_exists", "该邮箱已注册");
-    }
+    if (this.emailExists(email)) return silentResult();
 
     return this.issueCode("register", email);
   }
@@ -100,9 +102,7 @@ export class VerificationService {
         "仅支持主流邮箱提供商的地址",
       );
     }
-    if (this.emailExists(email)) {
-      throw new VerificationError(409, "account_exists", "该邮箱已被使用");
-    }
+    if (this.emailExists(email)) return silentResult();
 
     return this.issueCode("email-change", email);
   }
@@ -112,13 +112,7 @@ export class VerificationService {
     const email = normalizeEmail(requireEmail(body));
 
     // Do not reveal whether an address is registered.
-    if (!this.emailExists(email)) {
-      return {
-        ok: true,
-        retryAfterSeconds: RESEND_INTERVAL_SECONDS,
-        expiresInSeconds: CODE_TTL_MINUTES * 60,
-      };
-    }
+    if (!this.emailExists(email)) return silentResult();
 
     return this.issueCode("reset", email);
   }
@@ -150,7 +144,7 @@ export class VerificationService {
       throw new VerificationError(429, "too_many_attempts", "尝试次数过多，请重新获取验证码");
     }
 
-    if (!hashesEqual(hashCode(emailLower, purpose, code.trim()), row.code_hash)) {
+    if (!hashesEqual(this.hashCode(emailLower, purpose, code.trim()), row.code_hash)) {
       const attempts = row.attempts + 1;
       if (attempts >= MAX_ATTEMPTS) {
         this.clear(purpose, emailLower);
@@ -217,7 +211,7 @@ export class VerificationService {
          DO UPDATE SET code_hash = excluded.code_hash, attempts = 0,
                        sent_at = excluded.sent_at, expires_at = excluded.expires_at`,
       )
-      .run(emailLower, purpose, hashCode(emailLower, purpose, code), sentAt, expiresAt);
+      .run(emailLower, purpose, this.hashCode(emailLower, purpose, code), sentAt, expiresAt);
 
     try {
       await this.mail?.sendVerificationCode({
@@ -245,6 +239,12 @@ export class VerificationService {
     }
   }
 
+  private hashCode(emailLower: string, purpose: VerificationPurpose, code: string): string {
+    return createHmac("sha256", this.secret)
+      .update(`${emailLower}:${purpose}:${code}`)
+      .digest("hex");
+  }
+
   private purgeExpired(reference: Date): void {
     this.db
       .prepare("DELETE FROM verification_codes WHERE expires_at <= ?")
@@ -267,14 +267,18 @@ function requireEmail(body: unknown): string {
   return trimmed;
 }
 
+function silentResult(): CodeRequestResult {
+  return {
+    ok: true,
+    retryAfterSeconds: RESEND_INTERVAL_SECONDS,
+    expiresInSeconds: CODE_TTL_MINUTES * 60,
+  };
+}
+
 function generateCode(): string {
   return randomInt(0, 10 ** CODE_LENGTH)
     .toString()
     .padStart(CODE_LENGTH, "0");
-}
-
-function hashCode(emailLower: string, purpose: VerificationPurpose, code: string): string {
-  return createHash("sha256").update(`${emailLower}:${purpose}:${code}`).digest("hex");
 }
 
 function hashesEqual(actual: string, expected: string): boolean {

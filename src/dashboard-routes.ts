@@ -1,8 +1,9 @@
 import { readFile } from "node:fs/promises";
 import path from "node:path";
 import type { FastifyInstance, FastifyReply } from "fastify";
-import { createAccountGuard, requireRole } from "./account-routes.js";
 import type { AccountService, AccountUser } from "./accounts.js";
+import { sessionAccess } from "./auth.js";
+import { dashboardOverviewSchema } from "./schemas.js";
 import type { ServiceStateStore } from "./service-state.js";
 import type { SystemMetricsService } from "./system-metrics.js";
 
@@ -37,22 +38,26 @@ export function registerDashboardRoutes(
   serviceState: ServiceStateStore,
   systemMetrics: SystemMetricsService,
 ): void {
-  const guard = createAccountGuard(accounts, serviceState);
-  const reviewerGuard = [guard, requireRole("reviewer")];
-
-  app.get("/api/dashboard/overview", { preHandler: reviewerGuard }, async (request, reply) => {
-    reply.header("Cache-Control", "no-store");
-    const account = request.account as AccountUser;
-    const payload: Record<string, unknown> = {
-      totalUsers: accounts.countUsers(),
-      service: serviceState.get(),
-      generatedAt: new Date().toISOString(),
-    };
-    if (account.role === "superadmin") {
-      payload.system = await systemMetrics.get();
-    }
-    return payload;
-  });
+  app.get(
+    "/api/dashboard/overview",
+    {
+      config: { access: sessionAccess({ minRole: "reviewer" }) },
+      schema: { response: { 200: dashboardOverviewSchema } },
+    },
+    async (request, reply) => {
+      reply.header("Cache-Control", "no-store");
+      const account = request.account as AccountUser;
+      const payload: Record<string, unknown> = {
+        totalUsers: accounts.countUsers(),
+        service: serviceState.get(),
+        generatedAt: new Date().toISOString(),
+      };
+      if (account.role === "superadmin") {
+        payload.system = await systemMetrics.get();
+      }
+      return payload;
+    },
+  );
 
   app.get("/dashboard", async (_request, reply) => {
     await sendDashboardFile(reply, "index.html");

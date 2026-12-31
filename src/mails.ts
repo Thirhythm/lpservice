@@ -1,6 +1,8 @@
 import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
+import { AppError } from "./errors.js";
 import type { AccountRole } from "./roles.js";
+import { normalizeEmail, normalizeUsername } from "./validation.js";
 
 export const MAIL_RETENTION_DAYS = 30;
 export const MAIL_CLEANUP_INTERVAL_MS = 60 * 60 * 1000;
@@ -10,6 +12,7 @@ const TITLE_MAX_LENGTH = 120;
 const SENDER_MAX_LENGTH = 64;
 const CONTENT_MAX_BYTES = 64 * 1024;
 const RECIPIENTS_MAX = 500;
+const RECIPIENT_QUERY_CHUNK = 500;
 const DAY_MS = 86_400_000;
 
 export type MailAudience = "all" | "users";
@@ -52,14 +55,14 @@ export interface MailServiceOptions {
   now?: () => Date;
 }
 
-export class MailError extends Error {
+export class MailError extends AppError {
   constructor(
-    readonly statusCode: number,
-    readonly code: string,
+    statusCode: number,
+    code: string,
     message: string,
-    readonly details?: Record<string, unknown>,
+    details?: Record<string, unknown>,
   ) {
-    super(message);
+    super(statusCode, code, message, details);
     this.name = "MailError";
   }
 }
@@ -87,6 +90,10 @@ interface MailStateRow {
 
 interface ClientMailRow extends MailRow {
   read_at: string | null;
+}
+
+interface RecipientRow extends MailRecipient {
+  mail_id: string;
 }
 
 export class MailService {
@@ -150,30 +157,54 @@ export class MailService {
 
   listForUser(userId: string): ClientMailView[] {
     const now = this.now();
+    this.purgeExpired(now);
+    return this.selectVisibleMails(userId, now.toISOString()).map(toClientMailView);
+  }
+
+  listForUserPage(
+    userId: string,
+    page: number,
+    perPage: number,
+  ): { mails: ClientMailView[]; total: number } {
+    const now = this.now();
     const nowIso = now.toISOString();
     this.purgeExpired(now);
 
-    const rows = this.db
+    const totalRow = this.db
+      .prepare(
+        `SELECT COUNT(*) AS count
+           FROM mails m
+           LEFT JOIN mail_states s ON s.mail_id = m.id AND s.user_id = ?
+          WHERE ${VISIBLE_MAIL_WHERE}`,
+      )
+      .get(userId, nowIso, userId) as unknown as { count: number };
+
+    const rows = this.selectVisibleMails(userId, nowIso, perPage, (page - 1) * perPage);
+    return {
+      mails: rows.map(toClientMailView),
+      total: Number(totalRow.count),
+    };
+  }
+
+  private selectVisibleMails(
+    userId: string,
+    nowIso: string,
+    limit?: number,
+    offset?: number,
+  ): ClientMailRow[] {
+    const pagination = limit === undefined ? "" : "LIMIT ? OFFSET ?";
+    const parameters = limit === undefined ? [userId, nowIso, userId] : [userId, nowIso, userId, limit, offset ?? 0];
+    return this.db
       .prepare(
         `SELECT m.id, m.title, m.content, m.sender, m.pinned, m.audience,
                 m.created_at, m.updated_at, m.expires_at, s.read_at
            FROM mails m
            LEFT JOIN mail_states s ON s.mail_id = m.id AND s.user_id = ?
-          WHERE m.expires_at > ?
-            AND (m.audience = 'all' OR EXISTS (
-                  SELECT 1 FROM mail_recipients r
-                   WHERE r.mail_id = m.id AND r.user_id = ?
-                ))
-            AND (s.deleted_at IS NULL)
-          ORDER BY m.pinned DESC, m.created_at DESC, m.id`,
+          WHERE ${VISIBLE_MAIL_WHERE}
+          ORDER BY m.pinned DESC, m.created_at DESC, m.id
+          ${pagination}`,
       )
-      .all(userId, nowIso, userId) as unknown as ClientMailRow[];
-
-    return rows.map((row) => ({
-      ...toMailView(row),
-      read: row.read_at !== null,
-      readAt: row.read_at,
-    }));
+      .all(...parameters) as unknown as ClientMailRow[];
   }
 
   markRead(userId: string, mailId: string): { readAt: string } {
@@ -237,7 +268,15 @@ export class MailService {
       )
       .all(...parameters) as unknown as AdminMailRow[];
 
-    return rows.map((row) => this.toAdminMail(row));
+    const recipientsByMail = this.getRecipientsForMails(
+      rows.filter((row) => row.audience === "users").map((row) => row.id),
+    );
+    return rows.map((row) =>
+      this.toAdminMail(
+        row,
+        row.audience === "users" ? (recipientsByMail.get(row.id) ?? []) : [],
+      ),
+    );
   }
 
   update(mailId: string, body: unknown, actor: MailActor): AdminMailView {
@@ -343,30 +382,44 @@ export class MailService {
       )
       .get(mailId) as unknown as AdminMailRow | undefined;
     if (!row) throw mailNotFound();
-    return this.toAdminMail(row);
+    const recipients =
+      row.audience === "users"
+        ? (this.getRecipientsForMails([row.id]).get(row.id) ?? [])
+        : [];
+    return this.toAdminMail(row, recipients);
   }
 
-  private toAdminMail(row: AdminMailRow): AdminMailView {
+  private toAdminMail(row: AdminMailRow, recipients: MailRecipient[]): AdminMailView {
     return {
       ...toMailView(row),
       audience: row.audience as MailAudience,
-      recipients:
-        row.audience === "users" ? this.getRecipients(row.id) : [],
+      recipients,
       createdBy: row.created_by,
     };
   }
 
-  private getRecipients(mailId: string): MailRecipient[] {
-    const rows = this.db
-      .prepare(
-        `SELECT u.id, u.username, u.email
-           FROM mail_recipients r
-           JOIN users u ON u.id = r.user_id
-          WHERE r.mail_id = ?
-          ORDER BY u.username_lower`,
-      )
-      .all(mailId) as unknown as MailRecipient[];
-    return rows;
+  private getRecipientsForMails(mailIds: string[]): Map<string, MailRecipient[]> {
+    const grouped = new Map<string, MailRecipient[]>();
+    for (let start = 0; start < mailIds.length; start += RECIPIENT_QUERY_CHUNK) {
+      const chunk = mailIds.slice(start, start + RECIPIENT_QUERY_CHUNK);
+      const placeholders = chunk.map(() => "?").join(", ");
+      const rows = this.db
+        .prepare(
+          `SELECT r.mail_id, u.id, u.username, u.email
+             FROM mail_recipients r
+             JOIN users u ON u.id = r.user_id
+            WHERE r.mail_id IN (${placeholders})
+            ORDER BY u.username_lower`,
+        )
+        .all(...chunk) as unknown as RecipientRow[];
+      for (const row of rows) {
+        const recipient = { id: row.id, username: row.username, email: row.email };
+        const list = grouped.get(row.mail_id);
+        if (list) list.push(recipient);
+        else grouped.set(row.mail_id, [recipient]);
+      }
+    }
+    return grouped;
   }
 
   private resolveRecipients(value: unknown): MailRecipient[] {
@@ -391,12 +444,13 @@ export class MailService {
         throw new MailError(400, "invalid_input", "recipients must be non-empty strings");
       }
       const identifier = entry.trim();
-      const key = identifier.toLowerCase();
+      const usernameKey = normalizeUsername(identifier);
+      const emailKey = normalizeEmail(identifier);
       const row = this.db
         .prepare(
           "SELECT id, username, email FROM users WHERE username_lower = ? OR email_lower = ? LIMIT 1",
         )
-        .get(key, key) as unknown as MailRecipient | undefined;
+        .get(usernameKey, emailKey) as unknown as MailRecipient | undefined;
       if (!row) {
         throw new MailError(400, "unknown_recipient", `recipient not found: ${identifier}`, {
           recipient: identifier,
@@ -418,6 +472,21 @@ export class MailService {
       throw error;
     }
   }
+}
+
+const VISIBLE_MAIL_WHERE = `m.expires_at > ?
+            AND (m.audience = 'all' OR EXISTS (
+                  SELECT 1 FROM mail_recipients r
+                   WHERE r.mail_id = m.id AND r.user_id = ?
+                ))
+            AND (s.deleted_at IS NULL)`;
+
+function toClientMailView(row: ClientMailRow): ClientMailView {
+  return {
+    ...toMailView(row),
+    read: row.read_at !== null,
+    readAt: row.read_at,
+  };
 }
 
 function toMailView(row: MailRow): MailView {

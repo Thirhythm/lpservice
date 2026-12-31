@@ -1,5 +1,6 @@
 import { createHash, createHmac } from "node:crypto";
 import { Readable } from "node:stream";
+import { setTimeout as sleep } from "node:timers/promises";
 import { StorageError } from "./storage.js";
 
 const ALGORITHM = "AWS4-HMAC-SHA256";
@@ -7,6 +8,9 @@ const SERVICE = "s3";
 const UNSIGNED_PAYLOAD = "UNSIGNED-PAYLOAD";
 const EMPTY_PAYLOAD_SHA256 = createHash("sha256").update("").digest("hex");
 const MAX_REDIRECTS = 5;
+const MAX_DELETE_KEYS = 1000;
+const MAX_ATTEMPTS = 3;
+const RETRY_DELAYS_MS = [100, 300];
 
 export interface S3ClientOptions {
   endpoint: string;
@@ -94,6 +98,16 @@ interface BuiltRequest {
   headers: Record<string, string>;
   body?: RequestBody;
   duplex?: "half";
+}
+
+class AttemptError extends Error {
+  constructor(
+    readonly failure: S3Error,
+    readonly retryable: boolean,
+  ) {
+    super(failure.message);
+    this.name = "AttemptError";
+  }
 }
 
 export class S3Client {
@@ -215,40 +229,49 @@ export class S3Client {
       return;
     }
 
-    const body = Buffer.from(
-      [
-        '<?xml version="1.0" encoding="UTF-8"?>',
-        "<Delete>",
-        "<Quiet>true</Quiet>",
-        ...keys.map((key) => `<Object><Key>${escapeXml(key)}</Key></Object>`),
-        "</Delete>",
-      ].join(""),
-      "utf8",
-    );
-    try {
-      const response = await this.send({
-        method: "POST",
-        query: [["delete", ""]],
-        headers: {
-          "content-type": "application/xml",
-          "content-md5": createHash("md5").update(body).digest("base64"),
-        },
-        body,
-        contentLength: body.length,
-      });
-      const xml = await response.text();
-      const errors = xmlBlocks(xml, "Error")
-        .map((block) => xmlTag(block, "Key") ?? "")
-        .filter((key) => key !== "");
-      if (errors.length > 0) {
-        throw new S3Error(`S3 rejected deleteObjects for ${errors.length} key(s)`, 502);
+    let failed = 0;
+    for (let start = 0; start < keys.length; start += MAX_DELETE_KEYS) {
+      const batch = keys.slice(start, start + MAX_DELETE_KEYS);
+      const body = Buffer.from(
+        [
+          '<?xml version="1.0" encoding="UTF-8"?>',
+          "<Delete>",
+          "<Quiet>true</Quiet>",
+          ...batch.map((key) => `<Object><Key>${escapeXml(key)}</Key></Object>`),
+          "</Delete>",
+        ].join(""),
+        "utf8",
+      );
+      try {
+        const response = await this.send({
+          method: "POST",
+          query: [["delete", ""]],
+          headers: {
+            "content-type": "application/xml",
+            "content-md5": createHash("md5").update(body).digest("base64"),
+          },
+          body,
+          contentLength: body.length,
+        });
+        const xml = await response.text();
+        failed += xmlBlocks(xml, "Error")
+          .map((block) => xmlTag(block, "Key") ?? "")
+          .filter((key) => key !== "").length;
+      } catch (error) {
+        if (
+          error instanceof S3Error &&
+          (error.status === 400 ||
+            error.status === 501 ||
+            error.upstreamCode === "NotImplemented")
+        ) {
+          for (const key of batch) await this.deleteObject(key);
+          continue;
+        }
+        throw error;
       }
-    } catch (error) {
-      if (error instanceof S3Error && (error.status === 400 || error.status === 501)) {
-        for (const key of keys) await this.deleteObject(key);
-        return;
-      }
-      throw error;
+    }
+    if (failed > 0) {
+      throw new S3Error(`S3 rejected deleteObjects for ${failed} key(s)`, 502);
     }
   }
 
@@ -336,6 +359,22 @@ export class S3Client {
   }
 
   private async send(input: RequestInput): Promise<Response> {
+    const maxAttempts = input.body instanceof Readable ? 1 : MAX_ATTEMPTS;
+    for (let attempt = 1; ; attempt += 1) {
+      try {
+        return await this.sendOnce(input);
+      } catch (error) {
+        if (!(error instanceof AttemptError)) throw error;
+        const canRetry = attempt < maxAttempts && error.retryable && !input.signal?.aborted;
+        if (!canRetry) throw error.failure;
+        const delayMs =
+          RETRY_DELAYS_MS[Math.min(attempt - 1, RETRY_DELAYS_MS.length - 1)] ?? 0;
+        await sleep(delayMs);
+      }
+    }
+  }
+
+  private async sendOnce(input: RequestInput): Promise<Response> {
     const built = this.buildRequest(input);
     const timeoutMs = input.timeoutMs ?? this.options.timeoutMs;
     const signal =
@@ -359,7 +398,10 @@ export class S3Client {
       } as RequestInit & { duplex?: "half" });
     } catch (error) {
       const reason = error instanceof Error ? error.message : String(error);
-      throw new S3Error(`cannot reach object storage: ${reason}`, 502);
+      throw new AttemptError(
+        new S3Error(`cannot reach object storage: ${reason}`, 502),
+        true,
+      );
     }
 
     if (input.followRedirects) {
@@ -383,7 +425,10 @@ export class S3Client {
           });
         } catch (error) {
           const reason = error instanceof Error ? error.message : String(error);
-          throw new S3Error(`cannot reach object storage: ${reason}`, 502);
+          throw new AttemptError(
+            new S3Error(`cannot reach object storage: ${reason}`, 502),
+            true,
+          );
         }
       }
     }
@@ -395,10 +440,13 @@ export class S3Client {
     const detail = xmlTag(raw, "Message");
     const suffix = detail ? `: ${detail}` : "";
     const target = input.key ? ` ${input.key}` : "";
-    throw new S3Error(
-      `object storage rejected ${input.method}${target} (${code ?? `HTTP ${response.status}`}${suffix})`,
-      mapErrorStatus(response.status, code),
-      code,
+    throw new AttemptError(
+      new S3Error(
+        `object storage rejected ${input.method}${target} (${code ?? `HTTP ${response.status}`}${suffix})`,
+        mapErrorStatus(response.status, code),
+        code,
+      ),
+      isRetryableStatus(response.status),
     );
   }
 
@@ -522,6 +570,10 @@ function normalizeHeaderValue(value: string): string {
 
 function isRedirect(status: number): boolean {
   return status === 301 || status === 302 || status === 303 || status === 307 || status === 308;
+}
+
+function isRetryableStatus(status: number): boolean {
+  return status === 500 || status === 502 || status === 503 || status === 504;
 }
 
 function stripSensitiveHeaders(headers: Record<string, string>): Record<string, string> {

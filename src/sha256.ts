@@ -13,6 +13,9 @@ export interface HashInput {
   file: StorageFileObject;
 }
 
+export type HashResult = { sha256: string } | { error: string };
+export type HashProgressCallback = (path: string, result: HashResult) => void;
+
 export class HashComputationError extends Error {
   constructor(message: string, options?: ErrorOptions) {
     super(message, options);
@@ -25,13 +28,27 @@ export class Sha256Service {
 
   constructor(private readonly options: Sha256ServiceOptions) {}
 
-  async getHashes(inputs: readonly HashInput[]): Promise<Map<string, string>> {
-    const results = new Map<string, string>();
-    const computed = await mapLimit(inputs, this.options.concurrency, async (input) => {
-      const sha256 = await this.getHash(input.path, input.file);
-      return [input.path, sha256] as const;
+  async getHashesDetailed(
+    inputs: readonly HashInput[],
+    onProgress?: HashProgressCallback,
+  ): Promise<Map<string, HashResult>> {
+    const results = new Map<string, HashResult>();
+    await mapLimit(inputs, this.options.concurrency, async (input) => {
+      let result: HashResult;
+      try {
+        result = { sha256: await this.getHash(input.path, input.file) };
+      } catch (error) {
+        result = { error: describeHashError(error, input.file.name) };
+      }
+      results.set(input.path, result);
+      if (onProgress) {
+        try {
+          onProgress(input.path, result);
+        } catch {
+          // Progress listeners must not break hashing.
+        }
+      }
     });
-    for (const [key, value] of computed) results.set(key, value);
     return results;
   }
 
@@ -91,6 +108,11 @@ async function sha256StorageObject(
     size += buffer.length;
   }
   return { sha256: hash.digest("hex"), size };
+}
+
+function describeHashError(error: unknown, name: string): string {
+  if (error instanceof HashComputationError) return error.message;
+  return `failed to compute SHA256 for ${name}`;
 }
 
 async function mapLimit<T, R>(

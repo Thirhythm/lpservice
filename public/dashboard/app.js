@@ -1,4 +1,4 @@
-import { api, setApiToken, setUnauthorizedHandler } from "./api.js";
+import { api, setUnauthorizedHandler } from "./api.js";
 import { hydrateIcons, icon } from "./icons.js";
 import { requestVerificationCode, startCooldown } from "./verification.js";
 import {
@@ -11,6 +11,7 @@ import {
   toast,
 } from "./ui.js";
 import { renderAccount } from "./views/account.js";
+import { renderAudit } from "./views/audit.js";
 import { renderMyCharts, renderSubmitChart } from "./views/charts.js";
 import { renderCloud } from "./views/cloud.js";
 import { renderMails } from "./views/mails.js";
@@ -18,7 +19,7 @@ import { renderMaintenance } from "./views/maintenance.js";
 import { renderOverview } from "./views/overview.js";
 import { renderUsers } from "./views/users.js";
 
-const TOKEN_KEY = "lpservice.dashboard.token";
+const LEGACY_TOKEN_KEY = "lpservice.dashboard.token";
 const MANAGER_ROLES = ["superadmin", "admin", "reviewer"];
 const ALL_ROLES = ["superadmin", "admin", "reviewer", "user"];
 
@@ -57,6 +58,13 @@ const ROUTES = [
     icon: "build",
     roles: ["superadmin"],
     render: renderMaintenance,
+  },
+  {
+    id: "audit",
+    title: "审计日志",
+    icon: "shield",
+    roles: ["superadmin"],
+    render: renderAudit,
   },
   {
     id: "charts",
@@ -121,13 +129,8 @@ bindLogin();
 bindAuthLinks();
 bindShell();
 
-const storedToken = readToken();
-if (storedToken) {
-  setApiToken(storedToken);
-  void restoreSession();
-} else {
-  showLogin();
-}
+clearLegacyToken();
+void restoreSession();
 
 async function restoreSession() {
   try {
@@ -139,10 +142,12 @@ async function restoreSession() {
     }
     await enterApp(data.user);
   } catch (error) {
-    if (loginView.hidden) {
-      clearSession();
-      showLogin(error.message || "登录状态已失效，请重新登录。");
+    clearSession();
+    if (error.status === 401) {
+      showLogin();
+      return;
     }
+    showLogin(error.message || "登录状态已失效，请重新登录。");
   }
 }
 
@@ -169,8 +174,6 @@ function bindLogin() {
         password,
       });
 
-      setApiToken(result.token);
-      writeToken(result.token);
       loginPassword.value = "";
       await enterApp(result.user);
     } catch (error) {
@@ -333,8 +336,6 @@ async function submitRegistration(dialog) {
       password,
       code,
     });
-    setApiToken(result.token);
-    writeToken(result.token);
     loginPassword.value = "";
     await enterApp(result.user);
     return true;
@@ -417,13 +418,6 @@ function bindShell() {
 
   window.addEventListener("keydown", (event) => {
     if (event.key === "Escape") closeDrawer();
-  });
-
-  window.addEventListener("storage", (event) => {
-    if (event.key === TOKEN_KEY && !event.newValue && currentUser) {
-      clearSession();
-      showLogin("已在其他标签页退出登录。");
-    }
   });
 }
 
@@ -596,29 +590,17 @@ function readRouteId() {
   return raw || null;
 }
 
-function readToken() {
+function clearLegacyToken() {
   try {
-    return localStorage.getItem(TOKEN_KEY);
+    localStorage.removeItem(LEGACY_TOKEN_KEY);
   } catch {
-    return null;
-  }
-}
-
-function writeToken(token) {
-  try {
-    localStorage.setItem(TOKEN_KEY, token);
-  } catch {
-    // The in-memory token still works for the current page.
+    // Ignore storage access errors.
   }
 }
 
 function clearSession() {
-  setApiToken(null);
-  try {
-    localStorage.removeItem(TOKEN_KEY);
-  } catch {
-    // Ignore storage access errors.
-  }
+  currentUser = null;
+  clearLegacyToken();
 }
 
 function initials(name) {

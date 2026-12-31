@@ -8,6 +8,7 @@ export interface ChartRecord {
   name: string;
   title: string;
   creator: string;
+  ownerId: string | null;
   size: number;
   modified: string;
   status: ChartStatus;
@@ -23,6 +24,7 @@ interface ChartRow {
   name: string;
   title: string;
   creator: string;
+  owner_id: string | null;
   size: number;
   modified: string;
   status: string;
@@ -49,8 +51,8 @@ export class ChartRegistry {
     this.db
       .prepare(
         `INSERT OR REPLACE INTO charts
-           (path, name, title, creator, creator_lower, size, modified, status, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+           (path, name, title, creator, creator_lower, owner_id, size, modified, status, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         record.path,
@@ -58,6 +60,7 @@ export class ChartRegistry {
         record.title,
         record.creator,
         normalizeUsername(record.creator),
+        record.ownerId ?? null,
         record.size,
         record.modified,
         record.status,
@@ -69,20 +72,20 @@ export class ChartRegistry {
   findByPath(chartPath: string): ChartRecord | undefined {
     const row = this.db
       .prepare(
-        "SELECT path, name, title, creator, size, modified, status FROM charts WHERE path = ?",
+        "SELECT path, name, title, creator, owner_id, size, modified, status FROM charts WHERE path = ?",
       )
       .get(chartPath) as unknown as ChartRow | undefined;
     return row ? toRecord(row) : undefined;
   }
 
-  listByCreator(username: string): ChartRecord[] {
+  listByOwner(ownerId: string): ChartRecord[] {
     const rows = this.db
       .prepare(
-        `SELECT path, name, title, creator, size, modified, status
+        `SELECT path, name, title, creator, owner_id, size, modified, status
            FROM charts
-          WHERE creator_lower = ?`,
+          WHERE owner_id = ?`,
       )
-      .all(normalizeUsername(username)) as unknown as ChartRow[];
+      .all(ownerId) as unknown as ChartRow[];
     return rows.map(toRecord);
   }
 
@@ -117,8 +120,8 @@ export class ChartRegistry {
     const timestamp = this.now().toISOString();
     const insert = this.db.prepare(
       `INSERT OR REPLACE INTO charts
-         (path, name, title, creator, creator_lower, size, modified, status, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         (path, name, title, creator, creator_lower, owner_id, size, modified, status, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     );
     for (const record of records) {
       const nextPath = `${dstPath}${record.path.slice(srcPath.length)}`;
@@ -130,6 +133,7 @@ export class ChartRegistry {
         record.title,
         record.creator,
         normalizeUsername(record.creator),
+        record.ownerId ?? null,
         record.size,
         record.modified,
         status,
@@ -147,7 +151,7 @@ export class ChartRegistry {
 
   private listUnder(prefixPath: string): ChartRecord[] {
     const rows = this.db
-      .prepare("SELECT path, name, title, creator, size, modified, status FROM charts")
+      .prepare("SELECT path, name, title, creator, owner_id, size, modified, status FROM charts")
       .all() as unknown as ChartRow[];
     return rows
       .filter(
@@ -163,6 +167,7 @@ function toRecord(row: ChartRow): ChartRecord {
     name: row.name,
     title: row.title,
     creator: row.creator,
+    ownerId: row.owner_id ?? null,
     size: row.size,
     modified: row.modified,
     status: row.status === "published" ? "published" : "pending",

@@ -24,6 +24,9 @@ export class SmtpMailSender implements MailSender {
       host: config.host,
       port: config.port,
       secure: config.secure,
+      connectionTimeout: 10_000,
+      greetingTimeout: 10_000,
+      socketTimeout: 30_000,
       auth: config.user ? { user: config.user, pass: config.password } : undefined,
     });
   }

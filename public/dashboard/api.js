@@ -1,5 +1,7 @@
-let authToken = null;
 let unauthorizedHandler = () => {};
+
+const CSRF_COOKIE = "lpservice_csrf";
+const SAFE_METHODS = new Set(["GET", "HEAD", "OPTIONS"]);
 
 export class ApiError extends Error {
   constructor(message, status = 0, code = "request_failed", payload = null) {
@@ -11,21 +13,43 @@ export class ApiError extends Error {
   }
 }
 
-export function setApiToken(token) {
-  authToken = token || null;
-}
-
-export function getApiToken() {
-  return authToken;
-}
-
 export function setUnauthorizedHandler(handler) {
   unauthorizedHandler = typeof handler === "function" ? handler : () => {};
 }
 
+function errorCode(status, payload) {
+  if (status === 400 && payload?.statusCode === 400 && payload?.error === "Bad Request") {
+    return "validation_error";
+  }
+  return payload?.error || "request_failed";
+}
+
+function readCsrfToken() {
+  const prefix = `${CSRF_COOKIE}=`;
+  for (const part of document.cookie.split(";")) {
+    const trimmed = part.trim();
+    if (!trimmed.startsWith(prefix)) continue;
+    const raw = trimmed.slice(prefix.length);
+    try {
+      return decodeURIComponent(raw);
+    } catch {
+      return raw;
+    }
+  }
+  return "";
+}
+
+function isUnsafeMethod(method) {
+  return !SAFE_METHODS.has(String(method || "GET").toUpperCase());
+}
+
 async function request(path, options = {}) {
   const headers = new Headers(options.headers || {});
-  if (authToken) headers.set("Authorization", `Bearer ${authToken}`);
+  const method = options.method || "GET";
+  if (isUnsafeMethod(method)) {
+    const csrf = readCsrfToken();
+    if (csrf) headers.set("X-CSRF-Token", csrf);
+  }
 
   let body = options.body;
   if (options.json !== undefined) {
@@ -36,9 +60,10 @@ async function request(path, options = {}) {
   let response;
   try {
     response = await fetch(path, {
-      method: options.method || "GET",
+      method,
       headers,
       body,
+      credentials: "same-origin",
       signal: options.signal,
     });
   } catch (error) {
@@ -57,15 +82,14 @@ async function request(path, options = {}) {
   }
 
   if (!response.ok) {
-    if (response.status === 401 && authToken) {
-      authToken = null;
+    if (response.status === 401) {
       unauthorizedHandler();
     }
     const message =
       payload?.message ||
       payload?.error ||
       `请求失败（HTTP ${response.status}）`;
-    throw new ApiError(message, response.status, payload?.error || "request_failed", payload);
+    throw new ApiError(message, response.status, errorCode(response.status, payload), payload);
   }
 
   return payload;
@@ -97,8 +121,9 @@ function uploadRequest(url, file, onProgress) {
   return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest();
     xhr.open("PUT", url);
-    if (authToken) xhr.setRequestHeader("Authorization", `Bearer ${authToken}`);
     xhr.setRequestHeader("Content-Type", "application/octet-stream");
+    const csrf = readCsrfToken();
+    if (csrf) xhr.setRequestHeader("X-CSRF-Token", csrf);
 
     if (typeof onProgress === "function") {
       xhr.upload.addEventListener("progress", (event) => {
@@ -119,13 +144,12 @@ function uploadRequest(url, file, onProgress) {
         }
       }
       if (xhr.status < 200 || xhr.status >= 300) {
-        if (xhr.status === 401 && authToken) {
-          authToken = null;
+        if (xhr.status === 401) {
           unauthorizedHandler();
         }
         const message =
           payload?.message || payload?.error || `请求失败（HTTP ${xhr.status}）`;
-        reject(new ApiError(message, xhr.status, payload?.error || "request_failed", payload));
+        reject(new ApiError(message, xhr.status, errorCode(xhr.status, payload), payload));
         return;
       }
       resolve(payload);

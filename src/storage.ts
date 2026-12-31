@@ -13,9 +13,9 @@ export interface StorageFileInfo extends StorageFileObject {}
 
 export interface StorageDirectoryListing {
   content: StorageFileObject[];
-  total: number;
   write: boolean;
   provider?: string;
+  nextCursor?: string;
 }
 
 export interface StorageSearchEntry {
@@ -39,7 +39,7 @@ export interface StorageDirectoryEntry {
 }
 
 export interface StorageListOptions {
-  page?: number;
+  cursor?: string;
   perPage?: number;
   refresh?: boolean;
 }
@@ -85,13 +85,19 @@ export interface StorageBackend {
     options?: StorageListOptions,
   ): Promise<StorageDirectoryListing>;
   getInfo(storagePath: string): Promise<StorageFileInfo>;
-  getDirectories(storagePath: string): Promise<StorageDirectoryEntry[]>;
+  listDirectories(storagePath: string): Promise<StorageDirectoryEntry[]>;
+  listFilePaths(storagePath: string): Promise<string[]>;
+  copyFile(
+    sourcePath: string,
+    destPath: string,
+    options?: { overwrite?: boolean },
+  ): Promise<void>;
+  deleteFile(path: string): Promise<void>;
   search(
     parentPath: string,
     keywords: string,
     options?: StorageSearchOptions,
   ): Promise<StorageSearchResult>;
-  makeDirectory(storagePath: string): Promise<void>;
   rename(storagePath: string, name: string, overwrite?: boolean): Promise<void>;
   move(
     srcDir: string,
@@ -105,7 +111,7 @@ export interface StorageBackend {
     names: string[],
     options?: StorageTransferOptions,
   ): Promise<void>;
-  remove(dir: string, names: string[]): Promise<void>;
+  remove(dir: string, names: string[]): Promise<number>;
   upload(storagePath: string, source: Readable, options: StorageUploadOptions): Promise<void>;
   readRange(storagePath: string, position: number, length: number): Promise<Buffer>;
   download(storagePath: string, options?: StorageDownloadOptions): Promise<StorageDownload>;

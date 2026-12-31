@@ -4,12 +4,14 @@ import assert from "node:assert/strict";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { Readable } from "node:stream";
 import test from "node:test";
 import { deflateRawSync } from "node:zlib";
 import { AccountService } from "../src/accounts.js";
 import { buildApp } from "../src/app.js";
 import { ChartRegistry } from "../src/chart-registry.js";
-import { ChartService } from "../src/charts.js";
+import { ChartError, ChartService } from "../src/charts.js";
+import { CloudJobService } from "../src/cloud-jobs.js";
 import { CloudService, FULL_CLOUD_ACCESS } from "../src/cloud.js";
 import type { Config } from "../src/config.js";
 import { openDatabase } from "../src/database.js";
@@ -118,8 +120,10 @@ interface Harness {
   storage: FakeStorage;
   registry: ChartRegistry;
   cloud: CloudService;
+  jobs: CloudJobService;
   accounts: AccountService;
   userToken: string;
+  userId: string;
   close(): Promise<void>;
 }
 
@@ -131,6 +135,7 @@ async function createHarness(): Promise<Harness> {
     port: 3000,
     host: "127.0.0.1",
     apiKey: API_KEY,
+    trustProxy: "127.0.0.1",
     storage: {
       namespace: "tester",
       bucket: "lpservice",
@@ -143,7 +148,6 @@ async function createHarness(): Promise<Harness> {
     },
     accounts: {
       dbPath: path.join(directory, "data", "accounts.db"),
-      adminEmails: new Set<string>(),
       superAdminEmails: new Set<string>(),
       tokenTtlDays: 30,
     },
@@ -153,6 +157,10 @@ async function createHarness(): Promise<Harness> {
     hashCachePath: cachePath,
     sha256Concurrency: 1,
     metricsDiskRoot: directory,
+    streamIdleTimeoutMs: 60_000,
+    listCacheTtlMs: 10_000,
+    authRateLimit: { windowSeconds: 60, maxRequests: 10_000 },
+    codeRateLimit: { windowSeconds: 60, maxRequests: 10_000 },
   };
 
   const storage = new FakeStorage("https://pan.example.com");
@@ -162,7 +170,6 @@ async function createHarness(): Promise<Harness> {
   const db = openDatabase(config.accounts.dbPath);
   const accounts = new AccountService({
     db,
-    adminEmails: config.accounts.adminEmails,
     superAdminEmails: config.accounts.superAdminEmails,
     tokenTtlDays: config.accounts.tokenTtlDays,
     allowedEmailDomains: new Set([...ALLOWED_EMAIL_DOMAINS, "example.com"]),
@@ -175,11 +182,17 @@ async function createHarness(): Promise<Harness> {
   });
   const mails = new MailService({ db });
   const registry = new ChartRegistry({ db });
+  const jobs = new CloudJobService({
+    db,
+    storage,
+    basePath: BASE_PATH,
+    chartTracker: registry,
+  });
   const cloud = new CloudService({
     storage,
     basePath: BASE_PATH,
     uploadMaxBytes: config.cloud.uploadMaxBytes,
-    chartTracker: registry,
+    jobs,
   });
   const charts = new ChartService({
     storage,
@@ -207,9 +220,12 @@ async function createHarness(): Promise<Harness> {
     storage,
     registry,
     cloud,
+    jobs,
     accounts,
     userToken: user.token,
+    userId: user.user.id,
     async close() {
+      await jobs.whenIdle();
       await app.close();
       db.close();
       await rm(directory, { recursive: true, force: true });
@@ -251,6 +267,7 @@ test("lists only charts recorded for the signed-in user", async (t) => {
     name: "a.lpz",
     title: "Song A",
     creator: "alice",
+    ownerId: harness.userId,
     size: 10,
     modified: "2026-03-01T00:00:00.000Z",
     status: "pending",
@@ -260,6 +277,7 @@ test("lists only charts recorded for the signed-in user", async (t) => {
     name: "other.lpz",
     title: "Other",
     creator: "bob",
+    ownerId: null,
     size: 10,
     modified: "2026-03-02T00:00:00.000Z",
     status: "pending",
@@ -269,6 +287,7 @@ test("lists only charts recorded for the signed-in user", async (t) => {
     name: "b.lpz",
     title: "Song B",
     creator: " ALICE ",
+    ownerId: harness.userId,
     size: 10,
     modified: "2026-02-01T00:00:00.000Z",
     status: "published",
@@ -278,6 +297,7 @@ test("lists only charts recorded for the signed-in user", async (t) => {
     name: "c.lpz",
     title: "Song C",
     creator: "alice",
+    ownerId: harness.userId,
     size: 10,
     modified: "2026-04-01T00:00:00.000Z",
     status: "published",
@@ -351,6 +371,7 @@ test("upload validates chart.lp, Creator, and renames name conflicts", async (t)
   assert.ok(recorded);
   assert.equal(recorded.title, "Song A");
   assert.equal(recorded.creator, "alice");
+  assert.equal(recorded.ownerId, harness.userId);
   assert.equal(recorded.status, "pending");
   assert.equal(recorded.size, chartPackage("alice", "Song A").length);
 
@@ -366,6 +387,62 @@ test("upload validates chart.lp, Creator, and renames name conflicts", async (t)
   const wrongExtension = await upload("d.zip", chartPackage("alice", "Song D"));
   assert.equal(wrongExtension.statusCode, 400);
   assert.equal((wrongExtension.json() as { error: string }).error, "invalid_name");
+});
+
+test("upload times out when the request stream stalls and still cleans up", async (t) => {
+  const harness = await createHarness();
+  t.after(() => harness.close());
+  const service = new ChartService({
+    storage: harness.storage,
+    registry: harness.registry,
+    basePath: BASE_PATH,
+    uploadMaxBytes: 1024 * 1024,
+    streamIdleTimeoutMs: 30,
+  });
+  const stalled = new Readable({ read() {} });
+  stalled.push(Buffer.from("x"));
+
+  await assert.rejects(
+    () =>
+      service.upload({
+        userId: harness.userId,
+        username: "alice",
+        name: "stalled.lpz",
+        length: 10,
+        source: stalled,
+      }),
+    (error: unknown) =>
+      error instanceof ChartError &&
+      error.statusCode === 408 &&
+      error.code === "transfer_timeout",
+  );
+  assert.equal(harness.storage.uploads.length, 0);
+  assert.equal(harness.registry.listByOwner(harness.userId).length, 0);
+});
+
+test("upload rejects non-binary content types before parsing", async (t) => {
+  const harness = await createHarness();
+  t.after(() => harness.close());
+  const headers = auth(harness.userToken);
+
+  const jsonBody = await harness.app.inject({
+    method: "PUT",
+    url: "/api/charts/upload?name=json.lpz",
+    headers: { ...headers, "content-type": "application/json" },
+    payload: { hello: "world" },
+  });
+  assert.equal(jsonBody.statusCode, 415);
+  assert.equal((jsonBody.json() as { error: string }).error, "unsupported_media_type");
+
+  const missingType = await harness.app.inject({
+    method: "PUT",
+    url: "/api/charts/upload?name=missing.lpz",
+    headers,
+    payload: chartPackage("alice", "Missing"),
+  });
+  assert.equal(missingType.statusCode, 415);
+  assert.equal((missingType.json() as { error: string }).error, "unsupported_media_type");
+  assert.equal(harness.storage.uploads.length, 0);
 });
 
 test("upload works when Pending has no objects and records the chart without traversal", async (t) => {
@@ -386,7 +463,6 @@ test("upload works when Pending has no objects and records the chart without tra
     title: "Fresh",
     renamed: false,
   });
-  assert.ok(!harness.storage.calls.some((call) => call.name === "makeDirectory"));
 
   harness.storage.lastPath = "";
   const mine = await harness.app.inject({
@@ -405,6 +481,7 @@ test("upload works when Pending has no objects and records the chart without tra
 test("remove deletes only charts owned by the signed-in user", async (t) => {
   const harness = await createHarness();
   t.after(() => harness.close());
+  const bob = await register(harness.app, "bob", "bob@example.com");
 
   harness.storage.put(
     "/data/SongPackages/Pending/mine.lpz",
@@ -415,6 +492,7 @@ test("remove deletes only charts owned by the signed-in user", async (t) => {
     name: "mine.lpz",
     title: "Mine",
     creator: "alice",
+    ownerId: harness.userId,
     size: 10,
     modified: "2026-03-01T00:00:00.000Z",
     status: "pending",
@@ -428,6 +506,7 @@ test("remove deletes only charts owned by the signed-in user", async (t) => {
     name: "theirs.lpz",
     title: "Theirs",
     creator: "bob",
+    ownerId: bob.user.id,
     size: 10,
     modified: "2026-03-01T00:00:00.000Z",
     status: "published",
@@ -470,6 +549,22 @@ test("remove deletes only charts owned by the signed-in user", async (t) => {
   });
   assert.equal(invalidPath.statusCode, 400);
   assert.equal((invalidPath.json() as { error: string }).error, "invalid_input");
+
+  const missingPath = await harness.app.inject({
+    method: "POST",
+    url: "/api/charts/remove",
+    headers: auth(harness.userToken),
+    payload: {},
+  });
+  assert.equal(missingPath.statusCode, 400);
+  const missingPathBody = missingPath.json() as {
+    statusCode: number;
+    error: string;
+    message: string;
+  };
+  assert.equal(missingPathBody.statusCode, 400);
+  assert.equal(missingPathBody.error, "Bad Request");
+  assert.match(missingPathBody.message, /path/);
 
   const missing = await harness.app.inject({
     method: "POST",
@@ -522,33 +617,59 @@ test("cloud moves, copies and removals keep chart records in sync", async (t) =>
     name: "a.lpz",
     title: "Song A",
     creator: "alice",
+    ownerId: harness.userId,
     size: 10,
     modified: "2026-03-01T00:00:00.000Z",
     status: "pending",
   });
 
-  await harness.cloud.move(
+  const actor = { id: harness.userId, role: "admin" };
+
+  const movedJob = await harness.cloud.submitMove(
     { srcDir: "/SongPackages/Pending", dstDir: "/SongPackages/Sympathy", names: ["a.lpz"] },
     FULL_CLOUD_ACCESS,
+    harness.userId,
   );
+  await harness.jobs.whenIdle();
+  assert.equal(harness.jobs.get(movedJob.id, actor).status, "completed");
   const moved = harness.registry.findByPath("/SongPackages/Sympathy/a.lpz");
   assert.ok(moved);
   assert.equal(moved.status, "published");
+  assert.equal(moved.ownerId, harness.userId);
   assert.equal(harness.registry.findByPath("/SongPackages/Pending/a.lpz"), undefined);
 
-  await harness.cloud.copy(
-    { srcDir: "/SongPackages/Sympathy", dstDir: "/SongPackages/Album", names: ["a.lpz"] },
+  const renamedJob = await harness.cloud.submitRename(
+    { path: "/SongPackages/Sympathy/a.lpz", name: "renamed.lpz" },
     FULL_CLOUD_ACCESS,
+    harness.userId,
   );
-  const copied = harness.registry.findByPath("/SongPackages/Album/a.lpz");
+  await harness.jobs.whenIdle();
+  assert.equal(harness.jobs.get(renamedJob.id, actor).status, "completed");
+  assert.equal(harness.registry.findByPath("/SongPackages/Sympathy/a.lpz"), undefined);
+  const renamed = harness.registry.findByPath("/SongPackages/Sympathy/renamed.lpz");
+  assert.ok(renamed);
+  assert.equal(renamed.ownerId, harness.userId);
+
+  const copiedJob = await harness.cloud.submitCopy(
+    { srcDir: "/SongPackages/Sympathy", dstDir: "/SongPackages/Album", names: ["renamed.lpz"] },
+    FULL_CLOUD_ACCESS,
+    harness.userId,
+  );
+  await harness.jobs.whenIdle();
+  assert.equal(harness.jobs.get(copiedJob.id, actor).status, "completed");
+  const copied = harness.registry.findByPath("/SongPackages/Album/renamed.lpz");
   assert.ok(copied);
   assert.equal(copied.title, "Song A");
+  assert.equal(copied.ownerId, harness.userId);
 
-  await harness.cloud.remove(
-    { dir: "/SongPackages/Album", names: ["a.lpz"] },
+  const removedJob = await harness.cloud.submitRemove(
+    { dir: "/SongPackages/Album", names: ["renamed.lpz"] },
     FULL_CLOUD_ACCESS,
+    harness.userId,
   );
-  assert.equal(harness.registry.findByPath("/SongPackages/Album/a.lpz"), undefined);
+  await harness.jobs.whenIdle();
+  assert.equal(harness.jobs.get(removedJob.id, actor).status, "completed");
+  assert.equal(harness.registry.findByPath("/SongPackages/Album/renamed.lpz"), undefined);
 });
 
 test("reviewers can upload their own charts", async (t) => {
@@ -566,6 +687,61 @@ test("reviewers can upload their own charts", async (t) => {
   });
   assert.equal(response.statusCode, 200, response.body);
   assert.equal(harness.storage.uploads[0]?.path, "/data/SongPackages/Pending/rev.lpz");
+});
+
+test("chart ownership survives a username rename and takeover of the old name", async (t) => {
+  const harness = await createHarness();
+  t.after(() => harness.close());
+
+  const upload = await harness.app.inject({
+    method: "PUT",
+    url: "/api/charts/upload?name=owned.lpz",
+    headers: { ...auth(harness.userToken), "content-type": "application/octet-stream" },
+    payload: chartPackage("alice", "Owned"),
+  });
+  assert.equal(upload.statusCode, 200, upload.body);
+  const chartPath = "/SongPackages/Pending/owned.lpz";
+
+  const renamed = await harness.app.inject({
+    method: "PATCH",
+    url: "/api/account/me",
+    headers: auth(harness.userToken),
+    payload: { username: "alice2" },
+  });
+  assert.equal(renamed.statusCode, 200, renamed.body);
+
+  const squatter = await register(harness.app, "alice", "squatter@example.com");
+
+  const squatterMine = await harness.app.inject({
+    method: "GET",
+    url: "/api/charts/mine",
+    headers: auth(squatter.token),
+  });
+  assert.equal(squatterMine.statusCode, 200, squatterMine.body);
+  assert.deepEqual((squatterMine.json() as { charts: unknown[] }).charts, []);
+
+  const squatterRemove = await harness.app.inject({
+    method: "POST",
+    url: "/api/charts/remove",
+    headers: auth(squatter.token),
+    payload: { path: chartPath },
+  });
+  assert.equal(squatterRemove.statusCode, 403);
+
+  const ownerMine = await harness.app.inject({
+    method: "GET",
+    url: "/api/charts/mine",
+    headers: auth(harness.userToken),
+  });
+  assert.equal(ownerMine.statusCode, 200, ownerMine.body);
+  const payload = ownerMine.json() as {
+    charts: Array<{ path: string; title: string; creator: string }>;
+  };
+  assert.deepEqual(
+    payload.charts.map((chart) => [chart.path, chart.title, chart.creator]),
+    [[chartPath, "Owned", "alice"]],
+  );
+  assert.ok(harness.registry.findByPath(chartPath));
 });
 
 test("chart endpoints require a signed-in account", async (t) => {

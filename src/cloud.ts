@@ -1,13 +1,19 @@
 import { Transform, type Readable } from "node:stream";
+import { AppError } from "./errors.js";
+import { withIdleTimeout } from "./stream-watchdog.js";
 import {
   buildDownloadUrl,
   cloudDisplayPath,
   isValidEntryName,
   joinStoragePath,
   normalizeStoragePath,
-  parentStoragePath,
   resolveCloudStoragePath,
 } from "./paths.js";
+import type {
+  CloudJobActor,
+  CloudJobService,
+  CloudJobView,
+} from "./cloud-jobs.js";
 import type {
   StorageBackend,
   StorageDirectoryEntry,
@@ -19,6 +25,8 @@ import type {
 const MAX_PATH_LENGTH = 4096;
 const MAX_NAMES = 1000;
 const MAX_PER_PAGE = 1000;
+const MAX_CURSOR_LENGTH = 2048;
+const CURSOR_PATTERN = /^[A-Za-z0-9+/=_-]+$/;
 const DEFAULT_PER_PAGE = 100;
 const MAX_SEARCH_PER_PAGE = 200;
 
@@ -37,7 +45,7 @@ export interface CloudEntry {
 export interface CloudListResult {
   path: string;
   files: CloudEntry[];
-  total: number;
+  nextCursor: string | null;
   write: boolean;
   provider: string | null;
 }
@@ -65,16 +73,17 @@ export interface CloudServiceOptions {
   storage: StorageBackend;
   basePath: string;
   uploadMaxBytes: number;
-  chartTracker?: CloudChartTracker;
+  streamIdleTimeoutMs?: number;
+  jobs: CloudJobService;
 }
 
-export class CloudError extends Error {
+export class CloudError extends AppError {
   constructor(
-    readonly statusCode: number,
-    readonly code: string,
+    statusCode: number,
+    code: string,
     message: string,
   ) {
-    super(message);
+    super(statusCode, code, message);
     this.name = "CloudError";
   }
 }
@@ -84,20 +93,22 @@ export class CloudService {
   private readonly basePath: string;
   private readonly reviewerRoot: string;
   private readonly uploadMaxBytes: number;
-  private readonly chartTracker?: CloudChartTracker;
+  private readonly streamIdleTimeoutMs: number;
+  private readonly jobs: CloudJobService;
 
   constructor(options: CloudServiceOptions) {
     this.storage = options.storage;
     this.basePath = normalizeStoragePath(options.basePath);
     this.reviewerRoot = joinStoragePath(this.basePath, "/SongPackages");
     this.uploadMaxBytes = options.uploadMaxBytes;
-    this.chartTracker = options.chartTracker;
+    this.streamIdleTimeoutMs = options.streamIdleTimeoutMs ?? 60_000;
+    this.jobs = options.jobs;
   }
 
   async list(
     params: {
       path?: string;
-      page?: number;
+      cursor?: string;
       perPage?: number;
       refresh?: boolean;
       siteUrl?: string;
@@ -106,11 +117,11 @@ export class CloudService {
   ): Promise<CloudListResult> {
     const full = this.resolve(params.path);
     this.checkAccess(full, access);
-    const page = requireInteger(params.page ?? 1, "page", 1, Number.MAX_SAFE_INTEGER);
-    const perPage = requireInteger(params.perPage ?? DEFAULT_PER_PAGE, "perPage", 0, MAX_PER_PAGE);
+    const cursor = optionalCursor(params.cursor);
+    const perPage = requireInteger(params.perPage ?? DEFAULT_PER_PAGE, "perPage", 1, MAX_PER_PAGE);
 
     const [listing, siteUrl] = await Promise.all([
-      this.storage.listDirectory(full, { page, perPage, refresh: params.refresh ?? false }),
+      this.storage.listDirectory(full, { cursor, perPage, refresh: params.refresh ?? false }),
       this.resolveSiteUrl(params.siteUrl),
     ]);
 
@@ -119,7 +130,7 @@ export class CloudService {
       files: listing.content.map((file) =>
         this.toEntryAt(joinStoragePath(full, file.name), file, siteUrl),
       ),
-      total: listing.total,
+      nextCursor: listing.nextCursor ?? null,
       write: listing.write,
       provider: listing.provider ?? null,
     };
@@ -144,7 +155,7 @@ export class CloudService {
   ): Promise<{ path: string; dirs: CloudDirEntry[] }> {
     const full = this.resolve(params.path);
     this.checkAccess(full, access);
-    const items = await this.storage.getDirectories(full);
+    const items = await this.storage.listDirectories(full);
 
     const seen = new Set<string>();
     const dirs: CloudDirEntry[] = [];
@@ -201,17 +212,11 @@ export class CloudService {
     return { files, total: result.total };
   }
 
-  async makeDirectory(body: unknown): Promise<{ ok: true; path: string }> {
-    const input = requireObject(body);
-    const parent = this.resolve(optionalString(input.parent, "parent"));
-    const name = requireEntryName(input.name);
-    const full = joinStoragePath(parent, name);
-
-    await this.storage.makeDirectory(full);
-    return { ok: true, path: this.display(full) };
-  }
-
-  async rename(body: unknown, access: CloudAccess): Promise<{ ok: true; path: string }> {
+  async submitRename(
+    body: unknown,
+    access: CloudAccess,
+    actorId: string | null,
+  ): Promise<CloudJobView> {
     const input = requireObject(body);
     const full = this.resolve(optionalString(input.path, "path"));
     if (full === this.basePath) {
@@ -220,25 +225,37 @@ export class CloudService {
     await this.ensureFile(full, access);
     const name = requireEntryName(input.name);
     const overwrite = optionalBoolean(input.overwrite, "overwrite", false);
-
-    await this.storage.rename(full, name, overwrite);
-    const nextFull = joinStoragePath(parentStoragePath(full), name);
-    this.chartTracker?.renamePath(this.display(full), this.display(nextFull));
-    return { ok: true, path: this.display(nextFull) };
+    return this.jobs.create(
+      "rename",
+      { path: this.display(full), name, overwrite },
+      actorId,
+    );
   }
 
-  async move(body: unknown, access: CloudAccess): Promise<{ ok: true; count: number }> {
-    return this.transfer("move", body, access);
+  async submitMove(
+    body: unknown,
+    access: CloudAccess,
+    actorId: string | null,
+  ): Promise<CloudJobView> {
+    return this.submitTransfer("move", body, access, actorId);
   }
 
-  async copy(body: unknown, access: CloudAccess): Promise<{ ok: true; count: number }> {
+  async submitCopy(
+    body: unknown,
+    access: CloudAccess,
+    actorId: string | null,
+  ): Promise<CloudJobView> {
     if (access.reviewer) {
       throw new CloudError(403, "forbidden", "reviewers cannot copy files");
     }
-    return this.transfer("copy", body, access);
+    return this.submitTransfer("copy", body, access, actorId);
   }
 
-  async remove(body: unknown, access: CloudAccess): Promise<{ ok: true; count: number }> {
+  async submitRemove(
+    body: unknown,
+    access: CloudAccess,
+    actorId: string | null,
+  ): Promise<CloudJobView> {
     const input = requireObject(body);
     const dir = this.resolve(optionalString(input.dir, "dir"));
     const names = requireNames(input.names);
@@ -248,12 +265,23 @@ export class CloudService {
         await this.ensureFile(joinStoragePath(dir, name), access);
       }
     }
+    return this.jobs.create("remove", { dir: this.display(dir), names }, actorId);
+  }
 
-    await this.storage.remove(dir, names);
-    for (const name of names) {
-      this.chartTracker?.removeTree(this.display(joinStoragePath(dir, name)));
-    }
-    return { ok: true, count: names.length };
+  getJob(id: string, actor: CloudJobActor): CloudJobView {
+    return this.jobs.get(id, actor);
+  }
+
+  listJobs(actor: CloudJobActor, options?: { limit?: number }): CloudJobView[] {
+    return this.jobs.list(actor, options);
+  }
+
+  retryJob(id: string, actor: CloudJobActor): Promise<CloudJobView> {
+    return this.jobs.retry(id, actor);
+  }
+
+  rollbackJob(id: string, actor: CloudJobActor): Promise<CloudJobView> {
+    return this.jobs.rollback(id, actor);
   }
 
   async upload(params: {
@@ -285,6 +313,9 @@ export class CloudService {
     const maxBytes = this.uploadMaxBytes;
     let received = 0;
     let exceeded = false;
+    let timedOut = false;
+    const timeoutError = () =>
+      new CloudError(408, "transfer_timeout", "upload stalled while receiving data");
     const limiter = new Transform({
       transform(chunk: Buffer, _encoding, callback) {
         received += chunk.length;
@@ -297,8 +328,16 @@ export class CloudService {
         callback(null, chunk);
       },
     });
-    params.source.once("error", (error) => limiter.destroy(error));
-    params.source.pipe(limiter);
+    const watched = withIdleTimeout(params.source, {
+      timeoutMs: this.streamIdleTimeoutMs,
+      onTimeout: () => {
+        timedOut = true;
+        controller.abort();
+      },
+      createError: timeoutError,
+    });
+    watched.once("error", (error) => limiter.destroy(error));
+    watched.pipe(limiter);
 
     const signal = params.signal
       ? AbortSignal.any([params.signal, controller.signal])
@@ -313,20 +352,29 @@ export class CloudService {
       });
     } catch (error) {
       limiter.destroy();
+      watched.destroy();
       params.source.destroy();
       if (exceeded) throw uploadTooLarge(this.uploadMaxBytes);
+      if (timedOut) throw timeoutError();
       throw error;
     }
     if (exceeded) throw uploadTooLarge(this.uploadMaxBytes);
+    if (received !== length) {
+      limiter.destroy();
+      watched.destroy();
+      params.source.destroy();
+      throw new CloudError(400, "length_mismatch", "upload length does not match Content-Length");
+    }
 
     return { ok: true, path: this.display(full), size: length };
   }
 
-  private async transfer(
+  private async submitTransfer(
     kind: "move" | "copy",
     body: unknown,
     access: CloudAccess,
-  ): Promise<{ ok: true; count: number }> {
+    actorId: string | null,
+  ): Promise<CloudJobView> {
     const input = requireObject(body);
     const srcDir = this.resolve(optionalString(input.srcDir, "srcDir"));
     const dstDir = this.resolve(optionalString(input.dstDir, "dstDir"));
@@ -350,19 +398,18 @@ export class CloudService {
       if (access.reviewer) await this.ensureFile(source, access);
     }
 
-    if (kind === "move") {
-      await this.storage.move(srcDir, dstDir, names, options);
-    } else {
-      await this.storage.copy(srcDir, dstDir, names, options);
-    }
-
-    for (const name of names) {
-      const from = this.display(joinStoragePath(srcDir, name));
-      const to = this.display(joinStoragePath(dstDir, name));
-      if (kind === "move") this.chartTracker?.renamePath(from, to);
-      else this.chartTracker?.copyPath(from, to);
-    }
-    return { ok: true, count: names.length };
+    return this.jobs.create(
+      kind,
+      {
+        srcDir: this.display(srcDir),
+        dstDir: this.display(dstDir),
+        names,
+        overwrite: options.overwrite ?? false,
+        skipExisting: options.skipExisting ?? false,
+        merge: options.merge ?? false,
+      },
+      actorId,
+    );
   }
 
   private transferOptions(input: Record<string, unknown>): StorageTransferOptions {
@@ -525,6 +572,19 @@ function optionalString(value: unknown, field: string): string | undefined {
   if (value === undefined || value === null) return undefined;
   if (typeof value !== "string") {
     throw new CloudError(400, "invalid_input", `${field} must be a string`);
+  }
+  return value;
+}
+
+function optionalCursor(value: unknown): string | undefined {
+  if (value === undefined || value === null) return undefined;
+  if (
+    typeof value !== "string" ||
+    value.length === 0 ||
+    value.length > MAX_CURSOR_LENGTH ||
+    !CURSOR_PATTERN.test(value)
+  ) {
+    throw new CloudError(400, "invalid_input", "cursor is invalid");
   }
   return value;
 }

@@ -1745,6 +1745,17 @@ a {
   flex: 1;
 }
 
+.search-banner .spinner {
+  flex: none;
+  width: 15px;
+  height: 15px;
+}
+
+.search-banner.job-failed {
+  background: var(--error-container);
+  color: var(--on-error-container);
+}
+
 .file-name {
   display: flex;
   align-items: center;

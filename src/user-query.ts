@@ -1,4 +1,5 @@
 import { AccountError, type AccountRole, type ListUsersParams } from "./accounts.js";
+import { queryString } from "./http-helpers.js";
 import { isAccountRole } from "./roles.js";
 
 export interface UsersQuery {
@@ -17,12 +18,6 @@ export function parseListUsersQuery(query: unknown): ListUsersParams {
     page: queryInteger(input.page, 1, "page"),
     perPage: queryInteger(input.perPage, 50, "perPage"),
   };
-}
-
-function queryString(value: unknown): string | undefined {
-  if (typeof value === "string") return value;
-  if (Array.isArray(value) && typeof value[0] === "string") return value[0];
-  return undefined;
 }
 
 function queryInteger(value: unknown, fallback: number, field: string): number {

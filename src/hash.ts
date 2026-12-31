@@ -16,6 +16,8 @@ interface CacheFile {
 export class HashCache {
   private readonly entries = new Map<string, HashCacheEntry>();
   private saveChain: Promise<void> = Promise.resolve();
+  private revision = 0;
+  private dirty = false;
 
   constructor(private readonly filePath: string) {}
 
@@ -24,7 +26,10 @@ export class HashCache {
     try {
       raw = await readFile(this.filePath, "utf8");
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+        this.dirty = false;
+        return;
+      }
       throw error;
     }
 
@@ -41,6 +46,7 @@ export class HashCache {
       console.warn(`ignoring invalid hash cache ${this.filePath}: ${reason}`);
       this.entries.clear();
     }
+    this.dirty = false;
   }
 
   get(key: string, size: number, modified: string): string | undefined {
@@ -56,31 +62,45 @@ export class HashCache {
       sha256,
       updatedAt: new Date().toISOString(),
     });
+    this.markDirty();
   }
 
   prune(prefix: string, keep: ReadonlySet<string>): void {
     const directory = prefix.endsWith("/") ? prefix : `${prefix}/`;
+    let removed = false;
     for (const key of this.entries.keys()) {
       if (key.startsWith(directory) && !keep.has(key)) {
         this.entries.delete(key);
+        removed = true;
       }
     }
+    if (removed) this.markDirty();
   }
 
   async save(): Promise<void> {
+    if (!this.dirty) return;
+    const revision = this.revision;
     const snapshot = JSON.stringify({
       version: 1,
       entries: Object.fromEntries(this.entries),
     } satisfies CacheFile);
 
-    this.saveChain = this.saveChain.catch(() => undefined).then(async () => {
-      await mkdir(path.dirname(this.filePath), { recursive: true });
-      const temporary = `${this.filePath}.${process.pid}.tmp`;
-      await writeFile(temporary, snapshot, "utf8");
-      await rename(temporary, this.filePath);
-    });
+    this.saveChain = this.saveChain
+      .catch(() => undefined)
+      .then(async () => {
+        await mkdir(path.dirname(this.filePath), { recursive: true });
+        const temporary = `${this.filePath}.${process.pid}.tmp`;
+        await writeFile(temporary, snapshot, "utf8");
+        await rename(temporary, this.filePath);
+        if (this.revision === revision) this.dirty = false;
+      });
 
     return this.saveChain;
+  }
+
+  private markDirty(): void {
+    this.revision += 1;
+    this.dirty = true;
   }
 }
 

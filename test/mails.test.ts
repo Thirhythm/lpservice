@@ -8,6 +8,7 @@ import { AccountService } from "../src/accounts.js";
 import { buildApp } from "../src/app.js";
 import { ChartRegistry } from "../src/chart-registry.js";
 import { ChartService } from "../src/charts.js";
+import { CloudJobService } from "../src/cloud-jobs.js";
 import { CloudService } from "../src/cloud.js";
 import type { Config } from "../src/config.js";
 import { openDatabase } from "../src/database.js";
@@ -26,7 +27,6 @@ const PASSWORD = "password123";
 
 interface HarnessOptions {
   now?: () => Date;
-  adminEmails?: string[];
   superAdminEmails?: string[];
 }
 
@@ -36,6 +36,7 @@ async function createHarness(options: HarnessOptions = {}) {
     port: 3000,
     host: "127.0.0.1",
     apiKey: API_KEY,
+    trustProxy: "127.0.0.1",
     storage: {
       namespace: "tester",
       bucket: "lpservice",
@@ -48,7 +49,6 @@ async function createHarness(options: HarnessOptions = {}) {
     },
     accounts: {
       dbPath: ":memory:",
-      adminEmails: new Set(options.adminEmails ?? ["boss@example.com"]),
       superAdminEmails: new Set(options.superAdminEmails ?? []),
       tokenTtlDays: 365,
     },
@@ -58,6 +58,10 @@ async function createHarness(options: HarnessOptions = {}) {
     hashCachePath: path.join(tmpdir(), "lpservice-mail-test-cache.json"),
     sha256Concurrency: 1,
     metricsDiskRoot: tmpdir(),
+    streamIdleTimeoutMs: 60_000,
+    listCacheTtlMs: 10_000,
+    authRateLimit: { windowSeconds: 60, maxRequests: 10_000 },
+    codeRateLimit: { windowSeconds: 60, maxRequests: 10_000 },
   };
 
   const storage = new FakeStorage();
@@ -69,7 +73,6 @@ async function createHarness(options: HarnessOptions = {}) {
   });
   const accounts = new AccountService({
     db,
-    adminEmails: config.accounts.adminEmails,
     superAdminEmails: config.accounts.superAdminEmails,
     tokenTtlDays: config.accounts.tokenTtlDays,
     allowedEmailDomains: new Set([...ALLOWED_EMAIL_DOMAINS, "example.com"]),
@@ -84,11 +87,17 @@ async function createHarness(options: HarnessOptions = {}) {
   });
   const mails = new MailService({ db, now: options.now });
   const registry = new ChartRegistry({ db });
+  const jobs = new CloudJobService({
+    db,
+    storage,
+    basePath: config.storage.basePath,
+    chartTracker: registry,
+  });
   const cloud = new CloudService({
     storage,
     basePath: config.storage.basePath,
     uploadMaxBytes: config.cloud.uploadMaxBytes,
-    chartTracker: registry,
+    jobs,
   });
   const charts = new ChartService({
     storage,
@@ -113,7 +122,9 @@ async function createHarness(options: HarnessOptions = {}) {
   return {
     app,
     db,
+    accounts,
     async close() {
+      await jobs.whenIdle();
       await app.close();
       db.close();
     },
@@ -194,9 +205,10 @@ test("admin publishes broadcast mail; clients read and delete their own copy", a
   t.after(() => harness.close());
 
   const admin = await register(harness, "boss", "boss@example.com");
+  assert.equal(admin.user.role, "user");
+  harness.accounts.setRole(admin.user.id, { role: "admin" });
   const alice = await register(harness, "alice", "alice@example.com");
   const bob = await register(harness, "bob", "bob@example.com");
-  assert.equal(admin.user.role, "admin");
   assert.equal(alice.user.role, "user");
 
   const normalCreate = await createMail(harness, alice.token, {
@@ -243,6 +255,19 @@ test("admin publishes broadcast mail; clients read and delete their own copy", a
   assert.equal(created.audience, "all");
   assert.deepEqual(created.recipients, []);
   assert.equal(created.pinned, true);
+  assert.deepEqual(Object.keys(created).sort(), [
+    "audience",
+    "content",
+    "createdAt",
+    "createdBy",
+    "expiresAt",
+    "id",
+    "pinned",
+    "recipients",
+    "sender",
+    "title",
+    "updatedAt",
+  ]);
 
   const late = await register(harness, "carol", "carol@example.com");
   const aliceMails = await listMails(harness, alice.token);
@@ -250,6 +275,18 @@ test("admin publishes broadcast mail; clients read and delete their own copy", a
     aliceMails.map((mail) => mail.title),
     ["重要公告", "普通公告"],
   );
+  assert.deepEqual(Object.keys(aliceMails[0] as object).sort(), [
+    "content",
+    "createdAt",
+    "expiresAt",
+    "id",
+    "pinned",
+    "read",
+    "readAt",
+    "sender",
+    "title",
+    "updatedAt",
+  ]);
   assert.equal(aliceMails[0]?.read, false);
   assert.equal(aliceMails[0]?.sender, "系统");
   assert.equal(aliceMails[1]?.sender, "运营组");
@@ -337,15 +374,17 @@ test("admin publishes broadcast mail; clients read and delete their own copy", a
 
 test("admins manage only their own mails while superadmin manages all", async (t) => {
   const harness = await createHarness({
-    adminEmails: ["boss@example.com", "second@example.com"],
     superAdminEmails: ["root@example.com"],
   });
   t.after(() => harness.close());
 
   const boss = await register(harness, "boss", "boss@example.com");
+  harness.accounts.setRole(boss.user.id, { role: "admin" });
   const second = await register(harness, "second", "second@example.com");
+  harness.accounts.setRole(second.user.id, { role: "admin" });
   const root = await register(harness, "root", "root@example.com");
   const user = await register(harness, "alice", "alice@example.com");
+  assert.equal(root.user.role, "superadmin");
 
   const bossMail = await createMail(harness, boss.token, {
     title: "boss mail",
@@ -472,6 +511,7 @@ test("targeted mail is only visible to the configured recipients", async (t) => 
   t.after(() => harness.close());
 
   const admin = await register(harness, "boss", "boss@example.com");
+  harness.accounts.setRole(admin.user.id, { role: "admin" });
   const alice = await register(harness, "alice", "alice@example.com");
   const bob = await register(harness, "bob", "bob@example.com");
   const carol = await register(harness, "carol", "carol@example.com");
@@ -530,12 +570,139 @@ test("targeted mail is only visible to the configured recipients", async (t) => 
   assert.equal(forbiddenDelete.statusCode, 404);
 });
 
+test("recipient identifiers are NFKC-normalized and admin list batches recipients", async (t) => {
+  const harness = await createHarness();
+  t.after(() => harness.close());
+
+  const admin = await register(harness, "boss", "boss@example.com");
+  harness.accounts.setRole(admin.user.id, { role: "admin" });
+  await register(harness, "alice", "alice@example.com");
+
+  const created = await createMail(harness, admin.token, {
+    title: "nfkc",
+    sender: "系统",
+    content: "hi",
+    audience: "users",
+    recipients: ["ＡＬＩＣＥ"],
+  });
+  assert.equal(created.statusCode, 201, created.body);
+  const mail = (created.json() as { mail: MailBody }).mail;
+  assert.deepEqual(
+    mail.recipients.map((recipient) => recipient.username),
+    ["alice"],
+  );
+
+  const adminList = await harness.app.inject({
+    method: "GET",
+    url: "/api/admin/mails",
+    headers: auth(admin.token),
+  });
+  assert.equal(adminList.statusCode, 200);
+  const listed = (adminList.json() as { mails: MailBody[] }).mails;
+  assert.deepEqual(
+    listed.map((item) => item.recipients.map((recipient) => recipient.username)),
+    [["alice"]],
+  );
+});
+
+test("user mail listing supports opt-in pagination", async (t) => {
+  let current = new Date("2026-03-01T00:00:00.000Z");
+  const harness = await createHarness({ now: () => current });
+  t.after(() => harness.close());
+
+  const admin = await register(harness, "boss", "boss@example.com");
+  harness.accounts.setRole(admin.user.id, { role: "admin" });
+  const alice = await register(harness, "alice", "alice@example.com");
+
+  for (const [title, pinned] of [
+    ["m1", false],
+    ["m2", false],
+    ["m3", true],
+    ["m4", false],
+  ] as const) {
+    const response = await createMail(harness, admin.token, {
+      title,
+      sender: "系统",
+      content: title,
+      pinned,
+    });
+    assert.equal(response.statusCode, 201, response.body);
+    current = new Date(current.getTime() + 1000);
+  }
+
+  const defaultResponse = await harness.app.inject({
+    method: "GET",
+    url: "/api/mails",
+    headers: auth(alice.token),
+  });
+  assert.equal(defaultResponse.statusCode, 200, defaultResponse.body);
+  const defaultBody = defaultResponse.json() as { mails: MailBody[]; total: number };
+  assert.deepEqual(
+    defaultBody.mails.map((mail) => mail.title),
+    ["m3", "m4", "m2", "m1"],
+  );
+  assert.equal(defaultBody.total, 4);
+
+  const firstPage = await harness.app.inject({
+    method: "GET",
+    url: "/api/mails?page=1&perPage=2",
+    headers: auth(alice.token),
+  });
+  assert.equal(firstPage.statusCode, 200, firstPage.body);
+  const firstBody = firstPage.json() as {
+    mails: MailBody[];
+    total: number;
+    page: number;
+    perPage: number;
+  };
+  assert.deepEqual(
+    firstBody.mails.map((mail) => mail.title),
+    ["m3", "m4"],
+  );
+  assert.equal(firstBody.total, 4);
+  assert.equal(firstBody.page, 1);
+  assert.equal(firstBody.perPage, 2);
+
+  const secondPage = await harness.app.inject({
+    method: "GET",
+    url: "/api/mails?page=2&perPage=2",
+    headers: auth(alice.token),
+  });
+  assert.equal(secondPage.statusCode, 200, secondPage.body);
+  const secondBody = secondPage.json() as { mails: MailBody[]; total: number };
+  assert.deepEqual(
+    secondBody.mails.map((mail) => mail.title),
+    ["m2", "m1"],
+  );
+  assert.equal(secondBody.total, 4);
+
+  for (const url of [
+    "/api/mails?page=0",
+    "/api/mails?page=abc",
+    "/api/mails?perPage=0",
+    "/api/mails?perPage=201",
+    "/api/mails?perPage=1.5",
+  ]) {
+    const invalid = await harness.app.inject({
+      method: "GET",
+      url,
+      headers: auth(alice.token),
+    });
+    assert.equal(invalid.statusCode, 400, url);
+    const body = invalid.json() as { statusCode: number; error: string; message: string };
+    assert.equal(body.statusCode, 400, url);
+    assert.equal(body.error, "Bad Request", url);
+    assert.equal(typeof body.message, "string", url);
+  }
+});
+
 test("mail expires after 30 days and is deleted from the cloud", async (t) => {
   let current = new Date("2026-01-01T00:00:00.000Z");
   const harness = await createHarness({ now: () => current });
   t.after(() => harness.close());
 
   const admin = await register(harness, "boss", "boss@example.com");
+  harness.accounts.setRole(admin.user.id, { role: "admin" });
   const alice = await register(harness, "alice", "alice@example.com");
 
   const defaultTtl = await createMail(harness, admin.token, {
@@ -597,6 +764,7 @@ test("mail payloads are validated and missing records return 404", async (t) => 
   t.after(() => harness.close());
 
   const admin = await register(harness, "boss", "boss@example.com");
+  harness.accounts.setRole(admin.user.id, { role: "admin" });
   const alice = await register(harness, "alice", "alice@example.com");
 
   const missingTitle = await createMail(harness, admin.token, {
@@ -604,6 +772,14 @@ test("mail payloads are validated and missing records return 404", async (t) => 
     content: "hi",
   });
   assert.equal(missingTitle.statusCode, 400);
+  const missingTitleBody = missingTitle.json() as {
+    statusCode: number;
+    error: string;
+    message: string;
+  };
+  assert.equal(missingTitleBody.statusCode, 400);
+  assert.equal(missingTitleBody.error, "Bad Request");
+  assert.match(missingTitleBody.message, /title/);
 
   const missingSender = await createMail(harness, admin.token, {
     title: "hi",
@@ -624,6 +800,14 @@ test("mail payloads are validated and missing records return 404", async (t) => 
     pinned: "yes",
   });
   assert.equal(invalidPinned.statusCode, 400);
+  const invalidPinnedBody = invalidPinned.json() as {
+    statusCode: number;
+    error: string;
+    message: string;
+  };
+  assert.equal(invalidPinnedBody.statusCode, 400);
+  assert.equal(invalidPinnedBody.error, "Bad Request");
+  assert.match(invalidPinnedBody.message, /pinned/);
 
   const hugeContent = await createMail(harness, admin.token, {
     title: "hi",

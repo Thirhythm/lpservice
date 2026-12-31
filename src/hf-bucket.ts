@@ -30,8 +30,11 @@ const PROVIDER = "huggingface";
 const DEFAULT_MULTIPART_THRESHOLD = 256 * 1024 * 1024;
 const DEFAULT_PART_SIZE = 256 * 1024 * 1024;
 const MAX_LIST_KEYS = 1000;
-const MAX_DIRECTORY_DEPTH = 32;
-const MAX_DIRECTORIES = 10_000;
+const DEFAULT_PER_PAGE = 100;
+const MAX_CURSOR_LENGTH = 2048;
+const CURSOR_PATTERN = /^[A-Za-z0-9+/=_-]+$/;
+const DEFAULT_LIST_CACHE_TTL_MS = 10_000;
+const MAX_LIST_CACHE_ENTRIES = 500;
 const MAX_SEARCH_OBJECTS = 50_000;
 const MAX_MULTIPART_PARTS = 10_000;
 
@@ -40,15 +43,24 @@ export interface HfBucketStorageOptions {
   publicUrl?: string;
   multipartThresholdBytes?: number;
   multipartPartSizeBytes?: number;
+  listCacheTtlMs?: number;
 }
 
 type PathKind = "file" | "dir";
+
+interface ListCacheEntry {
+  expiresAt: number;
+  value: unknown;
+}
 
 export class HfBucketStorage implements StorageBackend {
   private readonly client: S3Client;
   private readonly publicUrl?: string;
   private readonly multipartThresholdBytes: number;
   private readonly multipartPartSizeBytes: number;
+  private readonly listCacheTtlMs: number;
+  private readonly listCache = new Map<string, ListCacheEntry>();
+  private readonly keyLocks = new Map<string, Promise<void>>();
 
   constructor(options: HfBucketStorageOptions) {
     this.client = options.client;
@@ -56,6 +68,7 @@ export class HfBucketStorage implements StorageBackend {
     this.multipartThresholdBytes =
       options.multipartThresholdBytes ?? DEFAULT_MULTIPART_THRESHOLD;
     this.multipartPartSizeBytes = options.multipartPartSizeBytes ?? DEFAULT_PART_SIZE;
+    this.listCacheTtlMs = options.listCacheTtlMs ?? DEFAULT_LIST_CACHE_TTL_MS;
   }
 
   async listFiles(storagePath: string): Promise<StorageFileObject[]> {
@@ -68,16 +81,30 @@ export class HfBucketStorage implements StorageBackend {
     storagePath: string,
     options: StorageListOptions = {},
   ): Promise<StorageDirectoryListing> {
-    const entries = await this.listFiles(storagePath);
-    const total = entries.length;
-    const perPage = options.perPage ?? 0;
-    let content = entries;
-    if (perPage > 0) {
-      const page = Math.max(1, options.page ?? 1);
-      const start = (page - 1) * perPage;
-      content = entries.slice(start, start + perPage);
+    const normalized = normalizeStoragePath(storagePath);
+    const prefix = dirPrefix(normalized);
+    const perPage = normalizePerPage(options.perPage);
+    const cursor = normalizeCursor(options.cursor);
+    const cacheKey = `list:${prefix}:${cursor ?? ""}:${perPage}`;
+    if (!options.refresh) {
+      const cached = this.cacheGet<StorageDirectoryListing>(cacheKey);
+      if (cached) return cached;
     }
-    return { content, total, write: true, provider: PROVIDER };
+
+    const page = await this.client.listObjectsV2({
+      prefix,
+      delimiter: "/",
+      continuationToken: cursor,
+      maxKeys: perPage,
+    });
+    const result: StorageDirectoryListing = {
+      content: buildEntries(prefix, page.objects, page.prefixes),
+      write: true,
+      provider: PROVIDER,
+      ...(page.nextContinuationToken ? { nextCursor: page.nextContinuationToken } : {}),
+    };
+    this.cacheSet(cacheKey, result);
+    return result;
   }
 
   async getInfo(storagePath: string): Promise<StorageFileInfo> {
@@ -118,35 +145,66 @@ export class HfBucketStorage implements StorageBackend {
     throw new StorageError(`storage path not found: ${normalized}`, 404);
   }
 
-  async getDirectories(storagePath: string): Promise<StorageDirectoryEntry[]> {
+  async listDirectories(storagePath: string): Promise<StorageDirectoryEntry[]> {
     const root = normalizeStoragePath(storagePath);
+    const cacheKey = `dirs:${root}`;
+    const cached = this.cacheGet<StorageDirectoryEntry[]>(cacheKey);
+    if (cached) return cached;
+
+    const { prefixes } = await this.listAll({
+      prefix: dirPrefix(root),
+      delimiter: "/",
+    });
     const directories: StorageDirectoryEntry[] = [];
     const seen = new Set<string>();
-    const queue: Array<{ path: string; depth: number }> = [{ path: root, depth: 0 }];
-
-    while (queue.length > 0 && directories.length < MAX_DIRECTORIES) {
-      const current = queue.shift();
-      if (!current || current.depth >= MAX_DIRECTORY_DEPTH) continue;
-
-      const listing = await this.listAll({
-        prefix: dirPrefix(current.path),
-        delimiter: "/",
+    for (const prefix of prefixes) {
+      const full = `/${prefix.replace(/\/+$/, "")}`;
+      if (full === root || seen.has(full)) continue;
+      seen.add(full);
+      directories.push({
+        name: basename(full),
+        parent: parentStoragePath(full),
+        modified: "",
       });
-      for (const prefix of listing.prefixes) {
-        const full = `/${prefix.replace(/\/+$/, "")}`;
-        if (seen.has(full)) continue;
-        seen.add(full);
-        directories.push({
-          name: basename(full),
-          parent: parentStoragePath(full),
-          modified: "",
-        });
-        queue.push({ path: full, depth: current.depth + 1 });
-        if (directories.length >= MAX_DIRECTORIES) break;
-      }
     }
-
+    this.cacheSet(cacheKey, directories);
     return directories;
+  }
+
+  async listFilePaths(storagePath: string): Promise<string[]> {
+    const normalized = normalizeStoragePath(storagePath);
+    const keys = await this.listAllKeys(dirPrefix(normalized));
+    return keys.map((key) => `/${key}`);
+  }
+
+  async copyFile(
+    sourcePath: string,
+    destPath: string,
+    options: { overwrite?: boolean } = {},
+  ): Promise<void> {
+    const source = normalizeStoragePath(sourcePath);
+    const dest = normalizeStoragePath(destPath);
+    const sourceKey = toKey(source);
+    const destKey = toKey(dest);
+    if (sourceKey === "" || destKey === "") {
+      throw new StorageError("copy source and destination must point to files", 400);
+    }
+    this.invalidateListCache();
+    if (!(options.overwrite ?? false) && (await this.keyExists(destKey))) {
+      throw new StorageError(`destination already exists: ${dest}`, 409);
+    }
+    await this.client.copyObject(sourceKey, destKey);
+    this.invalidateListCache();
+  }
+
+  async deleteFile(storagePath: string): Promise<void> {
+    const key = toKey(storagePath);
+    if (key === "") {
+      throw new StorageError("delete path must point to a file", 400);
+    }
+    this.invalidateListCache();
+    await this.client.deleteObject(key);
+    this.invalidateListCache();
   }
 
   async search(
@@ -214,16 +272,11 @@ export class HfBucketStorage implements StorageBackend {
     return { content: matches.slice(start, start + perPage), total: matches.length };
   }
 
-  async makeDirectory(storagePath: string): Promise<void> {
-    // Object storage has no real directories; the key is validated so callers
-    // still get a deterministic error for malformed paths.
-    toKey(storagePath);
-  }
-
   async rename(storagePath: string, name: string, overwrite = false): Promise<void> {
     const source = normalizeStoragePath(storagePath);
     const dest = joinStoragePath(parentStoragePath(source), name);
     if (source === dest) return;
+    this.invalidateListCache();
 
     const kind = await this.statKind(source);
     if (!kind) throw new StorageError(`storage path not found: ${source}`, 404);
@@ -236,6 +289,7 @@ export class HfBucketStorage implements StorageBackend {
       }
       await this.client.copyObject(sourceKey, destKey);
       await this.client.deleteObject(sourceKey);
+      this.invalidateListCache();
       return;
     }
 
@@ -257,6 +311,7 @@ export class HfBucketStorage implements StorageBackend {
       await this.client.copyObject(key, target);
     }
     await this.client.deleteObjects(keys);
+    this.invalidateListCache();
   }
 
   async move(
@@ -277,11 +332,14 @@ export class HfBucketStorage implements StorageBackend {
     await this.transfer("copy", srcDir, dstDir, names, options);
   }
 
-  async remove(dir: string, names: string[]): Promise<void> {
+  async remove(dir: string, names: string[]): Promise<number> {
+    this.invalidateListCache();
+    let count = 0;
     for (const name of names) {
       const source = joinStoragePath(dir, name);
       const kind = await this.statKind(source);
       if (!kind) continue;
+      count += 1;
       if (kind === "file") {
         await this.client.deleteObject(toKey(source));
         continue;
@@ -289,6 +347,8 @@ export class HfBucketStorage implements StorageBackend {
       const keys = await this.listAllKeys(`${toKey(source)}/`);
       await this.client.deleteObjects(keys);
     }
+    this.invalidateListCache();
+    return count;
   }
 
   async upload(
@@ -307,28 +367,60 @@ export class HfBucketStorage implements StorageBackend {
     }
     const overwrite = options.overwrite ?? false;
 
-    if (!overwrite && (await this.keyExists(key))) {
-      throw new StorageError(`destination already exists: ${normalized}`, 409);
-    }
+    await this.withKeyLock(key, async () => {
+      this.invalidateListCache();
 
-    if (length <= this.multipartThresholdBytes) {
-      if (length === 0) {
-        await this.client.putObject(key, Buffer.alloc(0), {
-          contentLength: 0,
+      if (!overwrite) {
+        if (await this.keyExists(key)) {
+          throw new StorageError(`destination already exists: ${normalized}`, 409);
+        }
+        const listing = await this.client.listObjectsV2({ prefix: `${key}/`, maxKeys: 1 });
+        if (listing.objects.length > 0 || listing.prefixes.length > 0) {
+          throw new StorageError(`destination already exists: ${normalized}`, 409);
+        }
+      }
+
+      if (length <= this.multipartThresholdBytes) {
+        if (length === 0) {
+          await this.client.putObject(key, Buffer.alloc(0), {
+            contentLength: 0,
+            ifNoneMatch: overwrite ? undefined : "*",
+            signal: options.signal,
+          });
+          this.invalidateListCache();
+          return;
+        }
+        await this.client.putObject(key, source, {
+          contentLength: length,
           ifNoneMatch: overwrite ? undefined : "*",
           signal: options.signal,
         });
+        this.invalidateListCache();
         return;
       }
-      await this.client.putObject(key, source, {
-        contentLength: length,
-        ifNoneMatch: overwrite ? undefined : "*",
-        signal: options.signal,
-      });
-      return;
-    }
 
-    await this.multipartUpload(key, source, length, options.signal);
+      await this.multipartUpload(normalized, key, source, length, overwrite, options.signal);
+      this.invalidateListCache();
+    });
+  }
+
+  private async withKeyLock<T>(key: string, task: () => Promise<T>): Promise<T> {
+    const previous = this.keyLocks.get(key) ?? Promise.resolve();
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const next = previous.then(() => gate);
+    this.keyLocks.set(key, next);
+    await previous.catch(() => undefined);
+    try {
+      return await task();
+    } finally {
+      release();
+      if (this.keyLocks.get(key) === next) {
+        this.keyLocks.delete(key);
+      }
+    }
   }
 
   async readRange(storagePath: string, position: number, length: number): Promise<Buffer> {
@@ -383,6 +475,7 @@ export class HfBucketStorage implements StorageBackend {
     const overwrite = options.overwrite ?? false;
     const skipExisting = options.skipExisting ?? false;
     const merge = options.merge ?? false;
+    this.invalidateListCache();
 
     for (const name of names) {
       const source = joinStoragePath(srcDir, name);
@@ -428,12 +521,15 @@ export class HfBucketStorage implements StorageBackend {
         await this.client.deleteObjects(pairs.map((pair) => pair.sourceKey));
       }
     }
+    this.invalidateListCache();
   }
 
   private async multipartUpload(
+    normalizedPath: string,
     key: string,
     source: Readable,
     length: number,
+    overwrite: boolean,
     signal?: AbortSignal,
   ): Promise<void> {
     const tempDirectory = await mkdtemp(path.join(tmpdir(), "lpservice-mpu-"));
@@ -478,6 +574,9 @@ export class HfBucketStorage implements StorageBackend {
           400,
         );
       }
+      if (!overwrite && (await this.keyExists(key))) {
+        throw new StorageError(`destination already exists: ${normalizedPath}`, 409);
+      }
       await this.client.completeMultipartUpload(key, uploadId, parts);
       completed = true;
     } catch (error) {
@@ -493,6 +592,33 @@ export class HfBucketStorage implements StorageBackend {
     } finally {
       await rm(tempDirectory, { recursive: true, force: true }).catch(() => undefined);
     }
+  }
+
+  private cacheGet<T>(key: string): T | undefined {
+    if (this.listCacheTtlMs <= 0) return undefined;
+    const entry = this.listCache.get(key);
+    if (!entry) return undefined;
+    if (entry.expiresAt <= Date.now()) {
+      this.listCache.delete(key);
+      return undefined;
+    }
+    return entry.value as T;
+  }
+
+  private cacheSet(key: string, value: unknown): void {
+    if (this.listCacheTtlMs <= 0) return;
+    if (this.listCache.size >= MAX_LIST_CACHE_ENTRIES) {
+      const now = Date.now();
+      for (const [entryKey, entry] of this.listCache) {
+        if (entry.expiresAt <= now) this.listCache.delete(entryKey);
+      }
+      if (this.listCache.size >= MAX_LIST_CACHE_ENTRIES) this.listCache.clear();
+    }
+    this.listCache.set(key, { expiresAt: Date.now() + this.listCacheTtlMs, value });
+  }
+
+  private invalidateListCache(): void {
+    this.listCache.clear();
   }
 
   private async statKind(storagePath: string): Promise<PathKind | null> {
@@ -600,6 +726,24 @@ class SourceReader {
     }
     return written;
   }
+}
+
+function normalizePerPage(value: unknown): number {
+  if (typeof value !== "number" || !Number.isFinite(value)) return DEFAULT_PER_PAGE;
+  return Math.min(MAX_LIST_KEYS, Math.max(1, Math.floor(value)));
+}
+
+function normalizeCursor(value: unknown): string | undefined {
+  if (value === undefined) return undefined;
+  if (
+    typeof value !== "string" ||
+    value.length === 0 ||
+    value.length > MAX_CURSOR_LENGTH ||
+    !CURSOR_PATTERN.test(value)
+  ) {
+    throw new StorageError("cursor is invalid", 400);
+  }
+  return value;
 }
 
 function dirPrefix(storagePath: string): string {

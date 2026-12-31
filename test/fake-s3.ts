@@ -22,7 +22,14 @@ export interface FakeS3 {
   close(): Promise<void>;
 }
 
-export async function startFakeS3(bucket = "lpservice"): Promise<FakeS3> {
+export interface FakeS3Options {
+  rejectDeleteObjectsStatus?: number;
+}
+
+export async function startFakeS3(
+  bucket = "lpservice",
+  options: FakeS3Options = {},
+): Promise<FakeS3> {
   const objects = new Map<string, FakeS3Object>();
   const uploads = new Map<string, Map<number, Buffer>>();
   const requests: RecordedS3Request[] = [];
@@ -138,10 +145,23 @@ export async function startFakeS3(bucket = "lpservice"): Promise<FakeS3> {
     }
 
     if (method === "POST" && key === "" && query.has("delete")) {
+      if (options.rejectDeleteObjectsStatus !== undefined) {
+        sendError(
+          response,
+          options.rejectDeleteObjectsStatus,
+          "NotImplemented",
+          "DeleteObjects not supported",
+        );
+        return;
+      }
       const xml = body.toString("utf8");
       const keys = [...xml.matchAll(/<Key>([\s\S]*?)<\/Key>/g)].map((match) =>
         decodeXml(match[1] ?? ""),
       );
+      if (keys.length > 1000) {
+        sendError(response, 400, "MalformedXML", "cannot delete more than 1000 keys");
+        return;
+      }
       for (const deleteKey of keys) objects.delete(deleteKey);
       sendXml(response, 200, "<DeleteResult></DeleteResult>");
       return;

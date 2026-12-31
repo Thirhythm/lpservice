@@ -16,7 +16,6 @@ export interface StorageConfig {
 
 export interface AccountsConfig {
   dbPath: string;
-  adminEmails: ReadonlySet<string>;
   superAdminEmails: ReadonlySet<string>;
   tokenTtlDays: number;
 }
@@ -34,10 +33,16 @@ export interface MailConfig {
   from: string;
 }
 
+export interface RateLimitConfig {
+  windowSeconds: number;
+  maxRequests: number;
+}
+
 export interface Config {
   port: number;
   host: string;
   apiKey: string;
+  trustProxy: boolean | string;
   storage: StorageConfig;
   accounts: AccountsConfig;
   cloud: CloudConfig;
@@ -45,6 +50,10 @@ export interface Config {
   hashCachePath: string;
   sha256Concurrency: number;
   metricsDiskRoot: string;
+  streamIdleTimeoutMs: number;
+  listCacheTtlMs: number;
+  authRateLimit: RateLimitConfig;
+  codeRateLimit: RateLimitConfig;
 }
 
 function required(env: NodeJS.ProcessEnv, name: string): string {
@@ -62,6 +71,15 @@ function positiveInteger(raw: string | undefined, fallback: number, name: string
   return value;
 }
 
+function nonNegativeInteger(raw: string | undefined, fallback: number, name: string): number {
+  if (raw === undefined || raw.trim() === "") return fallback;
+  const value = Number(raw);
+  if (!Number.isInteger(value) || value < 0) {
+    throw new Error(`${name} must be a non-negative integer`);
+  }
+  return value;
+}
+
 function httpUrl(raw: string, name: string): string {
   let parsed: URL;
   try {
@@ -73,6 +91,15 @@ function httpUrl(raw: string, name: string): string {
     throw new Error(`${name} must use http or https`);
   }
   return raw.replace(/\/+$/, "");
+}
+
+function parseTrustProxy(raw: string | undefined): boolean | string {
+  const value = raw?.trim();
+  if (!value) return "127.0.0.1";
+  const lower = value.toLowerCase();
+  if (lower === "true" || lower === "1") return true;
+  if (lower === "false" || lower === "0") return false;
+  return value;
 }
 
 function parseBoolean(raw: string, name: string): boolean {
@@ -153,10 +180,10 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     port: positiveInteger(env.PORT, 3000, "PORT"),
     host: env.HOST?.trim() || "127.0.0.1",
     apiKey,
+    trustProxy: parseTrustProxy(env.TRUST_PROXY),
     storage: parseStorageConfig(env),
     accounts: {
       dbPath: path.resolve(env.ACCOUNT_DB_PATH?.trim() || "./data/accounts.db"),
-      adminEmails: parseEmailSet(env.ADMIN_EMAILS, "ADMIN_EMAILS"),
       superAdminEmails: parseEmailSet(env.SUPER_ADMIN_EMAILS, "SUPER_ADMIN_EMAILS"),
       tokenTtlDays: positiveInteger(env.ACCOUNT_TOKEN_TTL_DAYS, 30, "ACCOUNT_TOKEN_TTL_DAYS"),
     },
@@ -171,5 +198,31 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     hashCachePath: path.resolve(env.HASH_CACHE_PATH?.trim() || "./data/hash-cache.json"),
     sha256Concurrency: positiveInteger(env.SHA256_CONCURRENCY, 2, "SHA256_CONCURRENCY"),
     metricsDiskRoot: path.resolve(env.METRICS_DISK_ROOT?.trim() || "./data"),
+    streamIdleTimeoutMs: positiveInteger(
+      env.STREAM_IDLE_TIMEOUT_MS,
+      60_000,
+      "STREAM_IDLE_TIMEOUT_MS",
+    ),
+    listCacheTtlMs: nonNegativeInteger(
+      env.STORAGE_LIST_CACHE_TTL_MS,
+      10_000,
+      "STORAGE_LIST_CACHE_TTL_MS",
+    ),
+    authRateLimit: {
+      windowSeconds: 60,
+      maxRequests: positiveInteger(
+        env.AUTH_RATE_LIMIT_PER_MINUTE,
+        60,
+        "AUTH_RATE_LIMIT_PER_MINUTE",
+      ),
+    },
+    codeRateLimit: {
+      windowSeconds: 60,
+      maxRequests: positiveInteger(
+        env.CODE_RATE_LIMIT_PER_MINUTE,
+        10,
+        "CODE_RATE_LIMIT_PER_MINUTE",
+      ),
+    },
   };
 }

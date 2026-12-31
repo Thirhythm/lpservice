@@ -211,6 +211,130 @@ test("redirects drop credentials when the download moves to another origin", asy
   assert.equal(calls[1]?.headers.range, "bytes=0-6");
 });
 
+test("deleteObjects splits keys into batches of at most 1000", async (t) => {
+  const s3 = await startFakeS3();
+  t.after(() => s3.close());
+  const keys = Array.from({ length: 2501 }, (_, index) => `bulk/${index}.txt`);
+  for (const key of keys) {
+    s3.objects.set(key, {
+      data: Buffer.alloc(0),
+      lastModified: new Date("2026-01-01T00:00:00.000Z"),
+      contentType: "application/octet-stream",
+    });
+  }
+  const client = clientFor(s3.baseUrl);
+
+  await client.deleteObjects(keys);
+
+  assert.equal(s3.objects.size, 0);
+  const deleteRequests = s3.requests.filter(
+    (request) => request.method === "POST" && request.url.includes("delete="),
+  );
+  assert.equal(deleteRequests.length, 3);
+  assert.deepEqual(
+    deleteRequests.map(
+      (request) => [...request.body.toString("utf8").matchAll(/<Key>/g)].length,
+    ),
+    [1000, 1000, 501],
+  );
+  for (const request of deleteRequests) {
+    assert.ok(request.headers["content-md5"]);
+  }
+});
+
+test("deleteObjects falls back to per-key deletes when DeleteObjects is unsupported", async (t) => {
+  const s3 = await startFakeS3("lpservice", { rejectDeleteObjectsStatus: 501 });
+  t.after(() => s3.close());
+  const keys = Array.from({ length: 1200 }, (_, index) => `bulk/${index}.txt`);
+  for (const key of keys) {
+    s3.objects.set(key, {
+      data: Buffer.alloc(0),
+      lastModified: new Date("2026-01-01T00:00:00.000Z"),
+      contentType: "application/octet-stream",
+    });
+  }
+  const client = clientFor(s3.baseUrl);
+
+  await client.deleteObjects(keys);
+
+  assert.equal(s3.objects.size, 0);
+  const postRequests = s3.requests.filter((request) => request.method === "POST");
+  assert.equal(postRequests.length, 2);
+  const deleteRequests = s3.requests.filter((request) => request.method === "DELETE");
+  assert.equal(deleteRequests.length, 1200);
+});
+
+test("retries transient failures but not client errors, streamed bodies or caller aborts", async () => {
+  let calls = 0;
+  const flakyFetch: typeof fetch = async () => {
+    calls += 1;
+    if (calls === 1) {
+      return new Response("<Error><Code>SlowDown</Code><Message>retry</Message></Error>", {
+        status: 503,
+      });
+    }
+    return new Response("ok", { status: 200 });
+  };
+  const client = clientFor("https://tester.s3.hf.co", flakyFetch);
+  assert.equal(await (await client.getObject("a.txt")).text(), "ok");
+  assert.equal(calls, 2);
+
+  let networkCalls = 0;
+  const networkFetch: typeof fetch = async () => {
+    networkCalls += 1;
+    if (networkCalls <= 2) throw new TypeError("fetch failed");
+    return new Response("recovered", { status: 200 });
+  };
+  const networkClient = clientFor("https://tester.s3.hf.co", networkFetch);
+  assert.equal(await (await networkClient.getObject("a.txt")).text(), "recovered");
+  assert.equal(networkCalls, 3);
+
+  let forbiddenCalls = 0;
+  const forbiddenFetch: typeof fetch = async () => {
+    forbiddenCalls += 1;
+    return new Response("<Error><Code>AccessDenied</Code><Message>no</Message></Error>", {
+      status: 403,
+    });
+  };
+  const forbiddenClient = clientFor("https://tester.s3.hf.co", forbiddenFetch);
+  await assert.rejects(
+    () => forbiddenClient.headObject("a.txt"),
+    (error: unknown) => error instanceof StorageError && error.status === 403,
+  );
+  assert.equal(forbiddenCalls, 1);
+
+  let streamCalls = 0;
+  const streamFetch: typeof fetch = async () => {
+    streamCalls += 1;
+    return new Response("<Error><Code>InternalError</Code><Message>boom</Message></Error>", {
+      status: 503,
+    });
+  };
+  const streamClient = clientFor("https://tester.s3.hf.co", streamFetch);
+  await assert.rejects(
+    () =>
+      streamClient.putObject("a.txt", Readable.from([Buffer.from("hi")]), {
+        contentLength: 2,
+      }),
+    (error: unknown) => error instanceof StorageError,
+  );
+  assert.equal(streamCalls, 1);
+
+  let abortCalls = 0;
+  const abortFetch: typeof fetch = async () => {
+    abortCalls += 1;
+    throw Object.assign(new Error("aborted"), { name: "AbortError" });
+  };
+  const abortClient = clientFor("https://tester.s3.hf.co", abortFetch);
+  const controller = new AbortController();
+  controller.abort();
+  await assert.rejects(
+    () => abortClient.getObject("a.txt", { signal: controller.signal }),
+    (error: unknown) => error instanceof StorageError && error.status === 502,
+  );
+  assert.equal(abortCalls, 1);
+});
+
 test("S3 error codes map onto storage statuses", async () => {
   const cases: Array<{ status: number; code: string; expected: number }> = [
     { status: 404, code: "NoSuchKey", expected: 404 },

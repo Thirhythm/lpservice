@@ -18,6 +18,13 @@ import {
 const ADMIN_ROOT = "/";
 const REVIEWER_ROOT = "/SongPackages";
 const PER_PAGE = 100;
+const JOB_POLL_INTERVAL_MS = 700;
+const JOB_TYPE_LABELS = {
+  rename: "重命名",
+  move: "移动",
+  copy: "复制",
+  remove: "删除",
+};
 
 export async function renderCloud(root, ctx) {
   const { user } = ctx;
@@ -33,12 +40,9 @@ export async function renderCloud(root, ctx) {
         <div class="toolbar">
           ${
             isAdmin
-              ? `<button class="md-button tonal" id="cloud-new-folder" type="button">${icon(
-                  "add",
-                )}<span class="button-label">新建文件夹</span></button>
-                 <button class="md-button filled" id="cloud-upload" type="button">${icon(
-                   "upload",
-                 )}<span class="button-label">上传文件</span></button>`
+              ? `<button class="md-button filled" id="cloud-upload" type="button">${icon(
+                  "upload",
+                )}<span class="button-label">上传文件</span></button>`
               : ""
           }
           <button class="md-button text" id="cloud-refresh" type="button">
@@ -64,6 +68,7 @@ export async function renderCloud(root, ctx) {
           </select>
         </div>
         <div id="cloud-banner"></div>
+        <div id="cloud-job-banner"></div>
         <div id="cloud-table">${loadingBlock("正在读取云资源…")}</div>
         <div id="cloud-pagination"></div>
       </div>
@@ -72,32 +77,46 @@ export async function renderCloud(root, ctx) {
 
   const breadcrumbHost = root.querySelector("#cloud-breadcrumb");
   const bannerHost = root.querySelector("#cloud-banner");
+  const jobBannerHost = root.querySelector("#cloud-job-banner");
   const tableHost = root.querySelector("#cloud-table");
   const paginationHost = root.querySelector("#cloud-pagination");
   const searchForm = root.querySelector("#cloud-search-form");
   const searchInput = root.querySelector("#cloud-search");
   const scopeSelect = root.querySelector("#cloud-scope");
   const refreshButton = root.querySelector("#cloud-refresh");
-  const newFolderButton = root.querySelector("#cloud-new-folder");
   const uploadButton = root.querySelector("#cloud-upload");
 
   let cwd = accessibleRoot;
   let page = 1;
+  let cursor = null;
+  let cursorStack = [];
+  let nextCursor = null;
   let search = null;
   let currentEntries = [];
   let writable = true;
   let totalPages = 1;
   let requestId = 0;
+  let disposed = false;
+  let activeJob = null;
+  let jobPollTimer = null;
+  let jobPollToken = 0;
+
+  function resetListPaging() {
+    cursor = null;
+    cursorStack = [];
+    nextCursor = null;
+  }
 
   function navigate(path) {
     cwd = path || accessibleRoot;
     page = 1;
+    resetListPaging();
     search = null;
     searchInput.value = "";
     load(true);
   }
 
-  async function load(showLoading = true) {
+  async function load(showLoading = true, bypassCache = false) {
     const id = ++requestId;
     renderBreadcrumb();
     renderBanner();
@@ -129,24 +148,24 @@ export async function renderCloud(root, ctx) {
       } else {
         const params = new URLSearchParams({
           path: cwd,
-          page: String(page),
           perPage: String(PER_PAGE),
         });
+        if (cursor) params.set("cursor", cursor);
+        if (bypassCache) params.set("refresh", "true");
         const data = await api.get(`/api/admin/cloud/list?${params.toString()}`);
         if (id !== requestId) return;
         cwd = data.path || cwd;
         writable = data.write !== false;
         currentEntries = data.files;
-        const pages = Math.max(1, Math.ceil(data.total / PER_PAGE));
-        if (page > pages) {
-          page = pages;
-          await load(false);
+        nextCursor = data.nextCursor || null;
+        if (!currentEntries.length && cursor !== null && cursorStack.length > 0) {
+          cursor = cursorStack.pop() ?? null;
+          await load(false, bypassCache);
           return;
         }
-        totalPages = pages;
         renderBreadcrumb();
         tableHost.innerHTML = renderTable(data.files, false);
-        renderPagination(data.total);
+        renderListPagination();
         if (!writable) {
           bannerHost.innerHTML = `
             <div class="search-banner">
@@ -231,6 +250,24 @@ export async function renderCloud(root, ctx) {
           "chevron_right",
           "small",
         )}</button>
+      </div>
+    `;
+  }
+
+  function renderListPagination() {
+    if (cursorStack.length === 0 && !nextCursor) {
+      paginationHost.innerHTML = "";
+      return;
+    }
+    paginationHost.innerHTML = `
+      <div class="pagination">
+        <span class="page-info">第 ${cursorStack.length + 1} 页</span>
+        <button class="icon-button small" type="button" data-action="prev-page" ${
+          cursorStack.length === 0 ? "disabled" : ""
+        } aria-label="上一页">${icon("arrow_back", "small")}</button>
+        <button class="icon-button small" type="button" data-action="next-page" ${
+          nextCursor ? "" : "disabled"
+        } aria-label="下一页">${icon("chevron_right", "small")}</button>
       </div>
     `;
   }
@@ -355,46 +392,6 @@ export async function renderCloud(root, ctx) {
     return currentEntries.find((entry) => entry.path === path) || null;
   }
 
-  async function openNewFolderDialog() {
-    const dialog = openDialog({
-      title: "新建文件夹",
-      body: `
-        <div class="form-stack">
-          <label class="text-field">
-            <span class="text-field-label">文件夹名称</span>
-            <input id="new-folder-name" type="text" maxlength="255" autofocus />
-          </label>
-          <p class="form-hint">将创建在 ${escapeHtml(cwd)}</p>
-        </div>
-      `,
-      actions: [
-        { label: "取消" },
-        {
-          label: "创建",
-          variant: "filled",
-          onClick: async (openDialogElement) => {
-            const input = openDialogElement.querySelector("#new-folder-name");
-            const name = input?.value.trim() || "";
-            if (!name) {
-              toast("请输入文件夹名称。", "error");
-              input?.focus();
-              return false;
-            }
-            await api.post("/api/admin/cloud/mkdir", { parent: cwd, name });
-            toast("文件夹已创建。", "success");
-            await load(false);
-          },
-        },
-      ],
-    });
-    dialog.querySelector("#new-folder-name")?.addEventListener("keydown", (event) => {
-      if (event.key === "Enter") {
-        event.preventDefault();
-        dialog.querySelector(".dialog-actions .md-button.filled")?.click();
-      }
-    });
-  }
-
   async function openRenameDialog(entry) {
     const dialog = openDialog({
       title: "重命名",
@@ -422,9 +419,11 @@ export async function renderCloud(root, ctx) {
               input?.focus();
               return false;
             }
-            await api.post("/api/admin/cloud/rename", { path: entry.path, name });
-            toast("名称已更新。", "success");
-            await load(false);
+            const result = await api.post("/api/admin/cloud/rename", {
+              path: entry.path,
+              name,
+            });
+            if (!disposed) beginJob(result.job);
           },
         },
       ],
@@ -447,13 +446,11 @@ export async function renderCloud(root, ctx) {
     if (!confirmed) return;
 
     try {
-      await api.post("/api/admin/cloud/remove", {
+      const result = await api.post("/api/admin/cloud/remove", {
         dir: getParent(entry.path),
         names: [entry.name],
       });
-      toast("已删除。", "success");
-      if (currentEntries.length === 1 && page > 1) page -= 1;
-      await load(false);
+      if (!disposed) beginJob(result.job);
     } catch (error) {
       toast(error.message || "删除失败。", "error");
     }
@@ -461,9 +458,12 @@ export async function renderCloud(root, ctx) {
 
   function openTransferDialog(entry, kind) {
     const srcDir = getParent(entry.path);
-    const picker = createPicker(cwd, accessibleRoot);
+    let dialog = null;
+    const picker = createPicker(cwd, accessibleRoot, () => {
+      dialog?.querySelector(".dialog-actions .md-button.filled")?.click();
+    });
 
-    openDialog({
+    dialog = openDialog({
       title:
         kind === "move"
           ? entry.isDir
@@ -484,12 +484,11 @@ export async function renderCloud(root, ctx) {
               toast("目标目录不能与源目录相同。", "error");
               return false;
             }
-            await api.post(
+            const result = await api.post(
               kind === "move" ? "/api/admin/cloud/move" : "/api/admin/cloud/copy",
               { srcDir, dstDir, names: [entry.name] },
             );
-            toast(kind === "move" ? "已移动。" : "已复制。", "success");
-            await load(false);
+            if (!disposed) beginJob(result.job);
           },
         },
       ],
@@ -498,7 +497,7 @@ export async function renderCloud(root, ctx) {
     picker.load(cwd);
   }
 
-  function createPicker(initialPath, rootPath) {
+  function createPicker(initialPath, rootPath, onConfirm) {
     const wrapper = document.createElement("div");
     wrapper.className = "picker";
     wrapper.innerHTML = `
@@ -508,13 +507,16 @@ export async function renderCloud(root, ctx) {
           "small",
         )}</button>
         <span class="picker-path"></span>
+        <button class="md-button text compact" type="button" data-picker-select>选择当前目录</button>
       </div>
       <div class="picker-list"></div>
     `;
     const pathLabel = wrapper.querySelector(".picker-path");
     const list = wrapper.querySelector(".picker-list");
     const upButton = wrapper.querySelector("[data-picker-up]");
+    const selectButton = wrapper.querySelector("[data-picker-select]");
     let currentPath = initialPath;
+    let loadId = 0;
 
     function setPath(path) {
       currentPath = path;
@@ -523,12 +525,14 @@ export async function renderCloud(root, ctx) {
     }
 
     async function load(path) {
+      const id = ++loadId;
       setPath(path);
       list.innerHTML = loadingBlock("正在读取目录…");
       try {
         const data = await api.get(
           `/api/admin/cloud/dirs?path=${encodeURIComponent(path)}`,
         );
+        if (id !== loadId) return;
         if (!data.dirs.length) {
           list.innerHTML = `<div class="picker-empty">这里没有子目录</div>`;
           return;
@@ -542,6 +546,7 @@ export async function renderCloud(root, ctx) {
           )
           .join("");
       } catch (error) {
+        if (id !== loadId) return;
         list.innerHTML = `<div class="picker-empty">${escapeHtml(
           error.message || "目录读取失败。",
         )}</div>`;
@@ -551,6 +556,10 @@ export async function renderCloud(root, ctx) {
     upButton.addEventListener("click", () => {
       const parent = getParent(currentPath);
       if (currentPath !== rootPath) load(parent);
+    });
+
+    selectButton?.addEventListener("click", () => {
+      if (typeof onConfirm === "function") onConfirm(currentPath);
     });
 
     list.addEventListener("click", (event) => {
@@ -635,11 +644,13 @@ export async function renderCloud(root, ctx) {
     if (!q) {
       search = null;
       page = 1;
+      resetListPaging();
       load(true);
       return;
     }
     search = { q, scope: scopeSelect.value === "recursive" ? "recursive" : "folder" };
     page = 1;
+    resetListPaging();
     load(true);
   });
 
@@ -665,6 +676,7 @@ export async function renderCloud(root, ctx) {
     search = null;
     searchInput.value = "";
     page = 1;
+    resetListPaging();
     load(true);
   });
 
@@ -715,24 +727,211 @@ export async function renderCloud(root, ctx) {
   });
 
   paginationHost.addEventListener("click", (event) => {
-    const target = event.target instanceof Element ? event.target.closest("[data-action='page']") : null;
+    const target = event.target instanceof Element ? event.target.closest("[data-action]") : null;
     if (!target) return;
-    const next = Number(target.dataset.page);
-    if (Number.isSafeInteger(next) && next >= 1 && next <= totalPages) {
-      page = next;
+    const action = target.dataset.action;
+    if (action === "prev-page") {
+      if (cursorStack.length === 0) return;
+      cursor = cursorStack.pop() ?? null;
       load(true);
+      return;
+    }
+    if (action === "next-page") {
+      if (!nextCursor) return;
+      cursorStack.push(cursor);
+      cursor = nextCursor;
+      load(true);
+      return;
+    }
+    if (action === "page") {
+      const next = Number(target.dataset.page);
+      if (Number.isSafeInteger(next) && next >= 1 && next <= totalPages) {
+        page = next;
+        load(true);
+      }
     }
   });
 
-  if (newFolderButton) {
-    newFolderButton.addEventListener("click", openNewFolderDialog);
-  }
   if (uploadButton) {
     uploadButton.addEventListener("click", openUploadDialog);
   }
-  refreshButton.addEventListener("click", () => load(true));
+  refreshButton.addEventListener("click", () => {
+    if (search) {
+      load(true);
+      return;
+    }
+    resetListPaging();
+    load(true, true);
+  });
+
+  function jobTypeLabel(job) {
+    return JOB_TYPE_LABELS[job.type] || job.type;
+  }
+
+  function isJobPending(job) {
+    return job.status === "pending" || job.status === "running";
+  }
+
+  function stopJobTimer() {
+    if (jobPollTimer !== null) {
+      window.clearTimeout(jobPollTimer);
+      jobPollTimer = null;
+    }
+  }
+
+  function renderJobBanner() {
+    const job = activeJob;
+    if (!job) {
+      jobBannerHost.innerHTML = "";
+      return;
+    }
+    const label = escapeHtml(jobTypeLabel(job));
+    const progress = `${job.processed ?? 0}/${job.total ?? 0}`;
+    if (isJobPending(job)) {
+      jobBannerHost.innerHTML = `
+        <div class="search-banner">
+          <span class="spinner"></span>
+          <span>${label}任务${job.status === "pending" ? "排队中" : "执行中"} · ${escapeHtml(
+            progress,
+          )}</span>
+        </div>
+      `;
+      return;
+    }
+    if (job.status === "failed") {
+      const canRollback = job.type !== "remove";
+      jobBannerHost.innerHTML = `
+        <div class="search-banner job-failed">
+          ${icon("warning", "small")}
+          <span>${label}任务失败（${escapeHtml(progress)}）：${escapeHtml(
+            job.error || "未知错误",
+          )}</span>
+          ${job.summary ? `<span>${escapeHtml(job.summary)}</span>` : ""}
+          <span class="spacer"></span>
+          <button class="md-button text compact" type="button" data-job-action="retry">重试</button>
+          ${
+            canRollback
+              ? `<button class="md-button text compact" type="button" data-job-action="rollback">回滚</button>`
+              : ""
+          }
+          <button class="icon-button small" type="button" data-job-action="dismiss" aria-label="关闭">${icon(
+            "close",
+            "small",
+          )}</button>
+        </div>
+      `;
+      return;
+    }
+    if (job.status === "rolled_back") {
+      jobBannerHost.innerHTML = `
+        <div class="search-banner">
+          ${icon("info", "small")}
+          <span>${label}任务已回滚${job.summary ? `：${escapeHtml(job.summary)}` : ""}</span>
+          <span class="spacer"></span>
+          <button class="icon-button small" type="button" data-job-action="dismiss" aria-label="关闭">${icon(
+            "close",
+            "small",
+          )}</button>
+        </div>
+      `;
+      return;
+    }
+    jobBannerHost.innerHTML = "";
+  }
+
+  function scheduleJobPoll(token, id, delay = JOB_POLL_INTERVAL_MS) {
+    stopJobTimer();
+    jobPollTimer = window.setTimeout(() => {
+      void pollJob(token, id);
+    }, delay);
+  }
+
+  function beginJob(job) {
+    if (!job) return;
+    activeJob = job;
+    jobPollToken += 1;
+    const token = jobPollToken;
+    stopJobTimer();
+    renderJobBanner();
+    if (isJobPending(job)) {
+      scheduleJobPoll(token, job.id);
+    }
+  }
+
+  async function pollJob(token, id) {
+    if (disposed || token !== jobPollToken) return;
+    try {
+      const data = await api.get(`/api/admin/cloud/jobs/${encodeURIComponent(id)}`);
+      if (disposed || token !== jobPollToken) return;
+      const job = data.job;
+      activeJob = job;
+      renderJobBanner();
+      if (isJobPending(job)) {
+        scheduleJobPoll(token, id);
+        return;
+      }
+      if (job.status === "completed") {
+        toast(`${jobTypeLabel(job)}完成。`, "success");
+        activeJob = null;
+        renderJobBanner();
+        resetListPaging();
+        await load(false);
+      }
+    } catch (error) {
+      if (disposed || token !== jobPollToken) return;
+      scheduleJobPoll(token, id, 1500);
+    }
+  }
+
+  async function runJobCommand(action) {
+    if (!activeJob) return;
+    const job = activeJob;
+    try {
+      const data = await api.post(
+        `/api/admin/cloud/jobs/${encodeURIComponent(job.id)}/${action}`,
+        {},
+      );
+      if (disposed) return;
+      if (action === "rollback") {
+        activeJob = data.job;
+        jobPollToken += 1;
+        stopJobTimer();
+        renderJobBanner();
+        if (data.job.status === "rolled_back") toast("已回滚。", "success");
+        return;
+      }
+      beginJob(data.job);
+    } catch (error) {
+      if (disposed) return;
+      toast(error.message || "任务操作失败。", "error");
+    }
+  }
+
+  jobBannerHost.addEventListener("click", (event) => {
+    const target =
+      event.target instanceof Element ? event.target.closest("[data-job-action]") : null;
+    if (!target || !activeJob) return;
+    const action = target.dataset.jobAction;
+    if (action === "dismiss") {
+      jobPollToken += 1;
+      stopJobTimer();
+      activeJob = null;
+      renderJobBanner();
+      return;
+    }
+    if (action === "retry" || action === "rollback") {
+      void runJobCommand(action);
+    }
+  });
 
   await load(true);
+
+  return () => {
+    disposed = true;
+    jobPollToken += 1;
+    stopJobTimer();
+    activeJob = null;
+  };
 }
 
 function buildBreadcrumb(currentPath, rootPath) {

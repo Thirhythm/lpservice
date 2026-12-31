@@ -9,6 +9,7 @@ import { AccountService, type AccountUser } from "../src/accounts.js";
 import { buildApp } from "../src/app.js";
 import { ChartRegistry } from "../src/chart-registry.js";
 import { ChartService } from "../src/charts.js";
+import { CloudJobService } from "../src/cloud-jobs.js";
 import { CloudService } from "../src/cloud.js";
 import type { Config } from "../src/config.js";
 import { openDatabase } from "../src/database.js";
@@ -39,6 +40,7 @@ async function createHarness(options: { now?: () => Date } = {}) {
     port: 3000,
     host: "127.0.0.1",
     apiKey: API_KEY,
+    trustProxy: "127.0.0.1",
     storage: {
       namespace: "tester",
       bucket: "lpservice",
@@ -51,7 +53,6 @@ async function createHarness(options: { now?: () => Date } = {}) {
     },
     accounts: {
       dbPath: path.join(directory, "data", "accounts.db"),
-      adminEmails: new Set(["admin@example.com"]),
       superAdminEmails: new Set(["root@example.com", "root2@example.com"]),
       tokenTtlDays: 30,
     },
@@ -61,6 +62,10 @@ async function createHarness(options: { now?: () => Date } = {}) {
     hashCachePath: cachePath,
     sha256Concurrency: 2,
     metricsDiskRoot: directory,
+    streamIdleTimeoutMs: 60_000,
+    listCacheTtlMs: 10_000,
+    authRateLimit: { windowSeconds: 60, maxRequests: 10_000 },
+    codeRateLimit: { windowSeconds: 60, maxRequests: 10_000 },
   };
 
   const storage = new FakeStorage();
@@ -70,7 +75,6 @@ async function createHarness(options: { now?: () => Date } = {}) {
   const db = openDatabase(config.accounts.dbPath);
   const accounts = new AccountService({
     db,
-    adminEmails: config.accounts.adminEmails,
     superAdminEmails: config.accounts.superAdminEmails,
     tokenTtlDays: config.accounts.tokenTtlDays,
     allowedEmailDomains: new Set([...ALLOWED_EMAIL_DOMAINS, "example.com"]),
@@ -85,11 +89,17 @@ async function createHarness(options: { now?: () => Date } = {}) {
   });
   const mails = new MailService({ db });
   const registry = new ChartRegistry({ db });
+  const jobs = new CloudJobService({
+    db,
+    storage,
+    basePath: config.storage.basePath,
+    chartTracker: registry,
+  });
   const cloud = new CloudService({
     storage,
     basePath: config.storage.basePath,
     uploadMaxBytes: config.cloud.uploadMaxBytes,
-    chartTracker: registry,
+    jobs,
   });
   const charts = new ChartService({
     storage,
@@ -116,7 +126,9 @@ async function createHarness(options: { now?: () => Date } = {}) {
   return {
     app,
     rawInject,
+    accounts,
     async close() {
+      await jobs.whenIdle();
       await app.close();
       db.close();
       await rm(directory, { recursive: true, force: true });
@@ -225,6 +237,7 @@ test("overview requires a manager role and only exposes system metrics to supera
 
   const root = await register(harness.app, "root", "root@example.com");
   const admin = await register(harness.app, "admin", "admin@example.com");
+  harness.accounts.setRole(admin.user.id, { role: "admin" });
   const reviewerAccount = await register(harness.app, "review", "review@example.com");
   const reviewer = await promote(
     harness.app,
@@ -249,9 +262,13 @@ test("overview requires a manager role and only exposes system metrics to supera
   assert.equal(reviewerOverview.statusCode, 200, reviewerOverview.body);
   const reviewerBody = reviewerOverview.json() as {
     totalUsers: number;
+    service?: { mode: string; updatedAt: string | null };
+    generatedAt?: string;
     system?: unknown;
   };
   assert.equal(reviewerBody.totalUsers, 4);
+  assert.deepEqual(reviewerBody.service, { mode: "running", updatedAt: null });
+  assert.equal(typeof reviewerBody.generatedAt, "string");
   assert.equal(reviewerBody.system, undefined);
   assert.equal(reviewer.role, "reviewer");
 
@@ -285,6 +302,7 @@ test("admins can list users but cannot change roles", async (t) => {
 
   const root = await register(harness.app, "root", "root@example.com");
   const admin = await register(harness.app, "admin", "admin@example.com");
+  harness.accounts.setRole(admin.user.id, { role: "admin" });
   const user = await register(harness.app, "user1", "user1@example.com");
 
   const listed = await harness.app.inject({
@@ -296,6 +314,21 @@ test("admins can list users but cannot change roles", async (t) => {
   const listedBody = listed.json() as { total: number; users: AccountUser[] };
   assert.equal(listedBody.total, 1);
   assert.equal(listedBody.users[0]?.username, "user1");
+
+  const invalidQuery = await harness.app.inject({
+    method: "GET",
+    url: "/api/admin/users?role=owner",
+    headers: auth(admin.token),
+  });
+  assert.equal(invalidQuery.statusCode, 400);
+  const invalidQueryBody = invalidQuery.json() as {
+    statusCode: number;
+    error: string;
+    message: string;
+  };
+  assert.equal(invalidQueryBody.statusCode, 400);
+  assert.equal(invalidQueryBody.error, "Bad Request");
+  assert.match(invalidQueryBody.message, /role/);
 
   const forbidden = await harness.app.inject({
     method: "PATCH",
@@ -320,6 +353,7 @@ test("admins can ban, unban, edit or delete user accounts", async (t) => {
 
   const root = await register(harness.app, "root", "root@example.com");
   const admin = await register(harness.app, "admin", "admin@example.com");
+  harness.accounts.setRole(admin.user.id, { role: "admin" });
   const reviewerAccount = await register(harness.app, "review", "review@example.com");
   await promote(harness.app, root.token, reviewerAccount.user.id, "reviewer");
   const userOne = await register(harness.app, "user1", "user1@example.com");
@@ -364,7 +398,14 @@ test("admins can ban, unban, edit or delete user accounts", async (t) => {
     payload: { durationDays: 0 },
   });
   assert.equal(invalidDuration.statusCode, 400);
-  assert.equal((invalidDuration.json() as { error: string }).error, "invalid_duration");
+  const invalidDurationBody = invalidDuration.json() as {
+    statusCode: number;
+    error: string;
+    message: string;
+  };
+  assert.equal(invalidDurationBody.statusCode, 400);
+  assert.equal(invalidDurationBody.error, "Bad Request");
+  assert.match(invalidDurationBody.message, /durationDays/);
 
   const unbanned = await harness.app.inject({
     method: "PATCH",
@@ -436,6 +477,7 @@ test("temporary bans expire automatically", async (t) => {
   t.after(() => harness.close());
 
   const admin = await register(harness.app, "admin", "admin@example.com");
+  harness.accounts.setRole(admin.user.id, { role: "admin" });
   const user = await register(harness.app, "user1", "user1@example.com");
 
   const banned = await harness.app.inject({
@@ -483,6 +525,7 @@ test("admins can edit user profile and password", async (t) => {
 
   const root = await register(harness.app, "root", "root@example.com");
   const admin = await register(harness.app, "admin", "admin@example.com");
+  harness.accounts.setRole(admin.user.id, { role: "admin" });
   const user = await register(harness.app, "user1", "user1@example.com");
 
   const blockedEmail = await harness.app.inject({
@@ -561,7 +604,9 @@ test("superadmins manage every non-superadmin account but cannot modify superadm
 
   const root = await register(harness.app, "root", "root@example.com");
   const rootTwo = await register(harness.app, "root2", "root2@example.com");
+  harness.accounts.setRole(rootTwo.user.id, { role: "superadmin" });
   const admin = await register(harness.app, "admin", "admin@example.com");
+  harness.accounts.setRole(admin.user.id, { role: "admin" });
 
   const banned = await harness.app.inject({
     method: "PATCH",
@@ -604,6 +649,7 @@ test("superadmins can grant and revoke the superadmin role", async (t) => {
 
   const root = await register(harness.app, "root", "root@example.com");
   const admin = await register(harness.app, "admin", "admin@example.com");
+  harness.accounts.setRole(admin.user.id, { role: "admin" });
   const user = await register(harness.app, "user1", "user1@example.com");
 
   const adminPromote = await harness.app.inject({

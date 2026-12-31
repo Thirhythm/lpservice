@@ -1,5 +1,6 @@
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
+import { AppError } from "./errors.js";
 import { hashPassword, verifyPassword } from "./password.js";
 import {
   hasRoleAtLeast,
@@ -52,7 +53,6 @@ export interface ConfigDocument {
 
 export interface AccountServiceOptions {
   db: DatabaseSync;
-  adminEmails: ReadonlySet<string>;
   superAdminEmails: ReadonlySet<string>;
   tokenTtlDays: number;
   allowedEmailDomains?: ReadonlySet<string>;
@@ -73,14 +73,14 @@ export interface ListUsersResult {
   perPage: number;
 }
 
-export class AccountError extends Error {
+export class AccountError extends AppError {
   constructor(
-    readonly statusCode: number,
-    readonly code: string,
+    statusCode: number,
+    code: string,
     message: string,
-    readonly details?: Record<string, unknown>,
+    details?: Record<string, unknown>,
   ) {
-    super(message);
+    super(statusCode, code, message, details);
     this.name = "AccountError";
   }
 }
@@ -112,19 +112,25 @@ interface ConfigRow {
 
 export class AccountService {
   private readonly db: DatabaseSync;
-  private readonly adminEmails: ReadonlySet<string>;
   private readonly superAdminEmails: ReadonlySet<string>;
   private readonly tokenTtlMs: number;
+  private readonly slideWriteThresholdMs: number;
   private readonly allowedEmailDomains: ReadonlySet<string>;
   private readonly now: () => Date;
 
   constructor(options: AccountServiceOptions) {
     this.db = options.db;
-    this.adminEmails = options.adminEmails;
     this.superAdminEmails = options.superAdminEmails;
     this.tokenTtlMs = options.tokenTtlDays * 86_400_000;
+    // Sliding expiry only needs to be persisted when it actually moves; a bounded
+    // throttle avoids rewriting the session row on every authenticated request.
+    this.slideWriteThresholdMs = Math.min(this.tokenTtlMs / 24, 3_600_000);
     this.allowedEmailDomains = options.allowedEmailDomains ?? ALLOWED_EMAIL_DOMAINS;
     this.now = options.now ?? (() => new Date());
+  }
+
+  tokenTtlSeconds(): number {
+    return Math.floor(this.tokenTtlMs / 1000);
   }
 
   async register(body: unknown): Promise<SessionResult> {
@@ -140,6 +146,13 @@ export class AccountService {
     const email = requireString(input.email, "email").trim();
     if (!isValidEmail(email)) {
       throw new AccountError(400, "invalid_email", "email is not a valid address");
+    }
+    if (!isAllowedEmailDomain(email, this.allowedEmailDomains)) {
+      throw new AccountError(
+        400,
+        "email_not_allowed",
+        "仅支持主流邮箱提供商的地址注册",
+      );
     }
     const password = requireString(input.password, "password");
     if (!isValidPassword(password)) {
@@ -162,10 +175,10 @@ export class AccountService {
     const passwordHash = await hashPassword(password);
     const id = randomUUID();
     const timestamp = this.now().toISOString();
-    const role: AccountRole = this.superAdminEmails.has(emailLower)
-      ? "superadmin"
-      : this.adminEmails.has(emailLower)
-        ? "admin"
+    // Bootstrap rule: SUPER_ADMIN_EMAILS only seeds the very first superadmin.
+    const role: AccountRole =
+      this.superAdminEmails.has(emailLower) && !this.hasSuperAdmin()
+        ? "superadmin"
         : "user";
 
     try {
@@ -206,8 +219,9 @@ export class AccountService {
       .get(emailLower) as unknown as LoginUserRow | undefined;
 
     if (!row) {
-      // Keep the response time comparable to a real password check.
-      await hashPassword(password);
+      // Verify against a fixed dummy hash so unknown emails cost the same as a real check
+      // without deriving a new scrypt key on every request.
+      await verifyPassword(password, await getDummyPasswordHash());
       throw new AccountError(401, "invalid_credentials", "invalid email or password");
     }
 
@@ -249,16 +263,31 @@ export class AccountService {
     if (!row) return undefined;
 
     const now = this.now();
-    if (row.status !== "active" || Date.parse(row.expires_at) <= now.getTime()) {
+    const expiresAtMs = Date.parse(row.expires_at);
+    if (row.status !== "active" || expiresAtMs <= now.getTime()) {
       this.db.prepare("DELETE FROM sessions WHERE token_hash = ?").run(tokenHash);
       return undefined;
     }
 
-    this.db
-      .prepare("UPDATE sessions SET expires_at = ?, last_used_at = ? WHERE token_hash = ?")
-      .run(new Date(now.getTime() + this.tokenTtlMs).toISOString(), now.toISOString(), tokenHash);
+    // expires_at always equals last extension + TTL, so it doubles as the last
+    // slide timestamp without an extra column.
+    const lastExtendedAtMs = expiresAtMs - this.tokenTtlMs;
+    if (now.getTime() - lastExtendedAtMs >= this.slideWriteThresholdMs) {
+      this.db
+        .prepare("UPDATE sessions SET expires_at = ?, last_used_at = ? WHERE token_hash = ?")
+        .run(new Date(now.getTime() + this.tokenTtlMs).toISOString(), now.toISOString(), tokenHash);
+    }
 
     return toAccountUser(row);
+  }
+
+  getUser(id: string): AccountUser | undefined {
+    const row = this.db
+      .prepare(
+        "SELECT id, username, email, role, status, banned_until, created_at, updated_at FROM users WHERE id = ?",
+      )
+      .get(id) as unknown as UserRow | undefined;
+    return row ? toAccountUser(row) : undefined;
   }
 
   getConfig(userId: string): ConfigDocument {
@@ -694,6 +723,13 @@ export class AccountService {
       .run(timestamp, timestamp);
   }
 
+  private hasSuperAdmin(): boolean {
+    return (
+      this.db.prepare("SELECT 1 FROM users WHERE role = 'superadmin' LIMIT 1").get() !==
+      undefined
+    );
+  }
+
   private findUserId(column: "username_lower" | "email_lower", value: string): string | undefined {
     const row = this.db
       .prepare(`SELECT id FROM users WHERE ${column} = ?`)
@@ -726,6 +762,13 @@ export class AccountService {
 
     return { token, expiresAt, user };
   }
+}
+
+let dummyPasswordHash: Promise<string> | undefined;
+
+function getDummyPasswordHash(): Promise<string> {
+  dummyPasswordHash ??= hashPassword(randomBytes(32).toString("base64url"));
+  return dummyPasswordHash;
 }
 
 function toAccountUser(row: UserRow): AccountUser {

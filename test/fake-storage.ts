@@ -96,17 +96,19 @@ export class FakeStorage implements StorageBackend {
     storagePath: string,
     options: StorageListOptions = {},
   ): Promise<StorageDirectoryListing> {
-    this.lastList = { path: normalizeStoragePath(storagePath), options };
+    const normalized = normalizeStoragePath(storagePath);
+    this.lastList = { path: normalized, options };
     const entries = await this.listFiles(storagePath);
-    const total = entries.length;
-    const perPage = options.perPage ?? 0;
-    let content = entries;
-    if (perPage > 0) {
-      const page = Math.max(1, options.page ?? 1);
-      const start = (page - 1) * perPage;
-      content = entries.slice(start, start + perPage);
-    }
-    return { content, total, write: true, provider: "huggingface" };
+    const perPage =
+      typeof options.perPage === "number" && Number.isFinite(options.perPage)
+        ? Math.min(1000, Math.max(1, Math.floor(options.perPage)))
+        : 100;
+    const start = parseCursor(options.cursor);
+    const content = entries.slice(start, start + perPage);
+    const next = start + content.length;
+    const result: StorageDirectoryListing = { content, write: true, provider: "huggingface" };
+    if (next < entries.length) result.nextCursor = String(next);
+    return result;
   }
 
   async getInfo(storagePath: string): Promise<StorageFileInfo> {
@@ -136,25 +138,54 @@ export class FakeStorage implements StorageBackend {
     throw new StorageError(`storage path not found: ${normalized}`, 404);
   }
 
-  async getDirectories(storagePath: string): Promise<StorageDirectoryEntry[]> {
+  async listDirectories(storagePath: string): Promise<StorageDirectoryEntry[]> {
     const normalized = normalizeStoragePath(storagePath);
+    this.calls.push({ name: "listDirectories", args: [normalized] });
     const prefix = normalized === "/" ? "/" : `${normalized}/`;
-    const directories = new Set<string>();
+    const names = new Set<string>();
     for (const key of this.objects.keys()) {
       if (!key.startsWith(prefix)) continue;
       const remainder = key.slice(prefix.length);
-      const segments = remainder.split("/");
-      for (let index = 1; index < segments.length; index += 1) {
-        directories.add(joinStoragePath(normalized, segments.slice(0, index).join("/")));
-      }
+      const slash = remainder.indexOf("/");
+      if (slash === -1) continue;
+      names.add(remainder.slice(0, slash));
     }
-    return [...directories]
+    return [...names]
       .sort()
-      .map((dir) => ({
-        name: basename(dir),
-        parent: parentStoragePath(dir),
+      .map((name) => ({
+        name,
+        parent: normalized,
         modified: "",
       }));
+  }
+
+  async listFilePaths(storagePath: string): Promise<string[]> {
+    const normalized = normalizeStoragePath(storagePath);
+    this.calls.push({ name: "listFilePaths", args: [normalized] });
+    const prefix = normalized === "/" ? "/" : `${normalized}/`;
+    return [...this.objects.keys()].filter((key) => key.startsWith(prefix)).sort();
+  }
+
+  async copyFile(
+    sourcePath: string,
+    destPath: string,
+    options: { overwrite?: boolean } = {},
+  ): Promise<void> {
+    const source = normalizeStoragePath(sourcePath);
+    const dest = normalizeStoragePath(destPath);
+    this.calls.push({ name: "copyFile", args: [source, dest, options] });
+    const object = this.objects.get(source);
+    if (!object) throw new StorageError(`storage path not found: ${source}`, 404);
+    if (!(options.overwrite ?? false) && this.objects.has(dest)) {
+      throw new StorageError(`destination already exists: ${dest}`, 409);
+    }
+    this.objects.set(dest, { data: Buffer.from(object.data), modified: object.modified });
+  }
+
+  async deleteFile(storagePath: string): Promise<void> {
+    const normalized = normalizeStoragePath(storagePath);
+    this.calls.push({ name: "deleteFile", args: [normalized] });
+    this.objects.delete(normalized);
   }
 
   async search(
@@ -200,10 +231,6 @@ export class FakeStorage implements StorageBackend {
     return { content: matches.slice(start, start + perPage), total: matches.length };
   }
 
-  async makeDirectory(storagePath: string): Promise<void> {
-    this.calls.push({ name: "makeDirectory", args: [normalizeStoragePath(storagePath)] });
-  }
-
   async rename(storagePath: string, name: string, overwrite = false): Promise<void> {
     const source = normalizeStoragePath(storagePath);
     const dest = joinStoragePath(parentStoragePath(source), name);
@@ -246,14 +273,19 @@ export class FakeStorage implements StorageBackend {
     this.transfer(srcDir, dstDir, names, options, false);
   }
 
-  async remove(dir: string, names: string[]): Promise<void> {
+  async remove(dir: string, names: string[]): Promise<number> {
     const normalized = normalizeStoragePath(dir);
     this.calls.push({ name: "remove", args: [normalized, names] });
     this.removals.push({ dir: normalized, names });
+    let count = 0;
     for (const name of names) {
       const source = joinStoragePath(normalized, name);
-      for (const key of this.keysUnder(source)) this.objects.delete(key);
+      const keys = this.keysUnder(source);
+      if (keys.length === 0) continue;
+      count += 1;
+      for (const key of keys) this.objects.delete(key);
     }
+    return count;
   }
 
   async upload(
@@ -356,6 +388,12 @@ export class FakeStorage implements StorageBackend {
     const prefix = `${storagePath}/`;
     return [...this.objects.keys()].some((key) => key.startsWith(prefix));
   }
+}
+
+function parseCursor(cursor: string | undefined): number {
+  if (cursor === undefined) return 0;
+  if (!/^\d+$/.test(cursor)) throw new StorageError("cursor is invalid", 400);
+  return Number(cursor);
 }
 
 function basename(storagePath: string): string {

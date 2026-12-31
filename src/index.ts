@@ -1,7 +1,9 @@
 import { AccountService } from "./accounts.js";
 import { buildApp } from "./app.js";
+import { AuditService } from "./audit.js";
 import { ChartRegistry } from "./chart-registry.js";
 import { ChartService } from "./charts.js";
+import { CloudJobService } from "./cloud-jobs.js";
 import { CloudService } from "./cloud.js";
 import { loadConfig } from "./config.js";
 import { openDatabase } from "./database.js";
@@ -12,6 +14,7 @@ import { MAIL_CLEANUP_INTERVAL_MS, MailService } from "./mails.js";
 import { S3Client } from "./s3-client.js";
 import { ServiceStateStore } from "./service-state.js";
 import { Sha256Service } from "./sha256.js";
+import { Sha256JobService } from "./sha256-jobs.js";
 import { VerificationService } from "./verification.js";
 
 const config = loadConfig();
@@ -33,6 +36,7 @@ const s3 = new S3Client({
 const storage = new HfBucketStorage({
   client: s3,
   publicUrl: config.storage.publicUrl,
+  listCacheTtlMs: config.listCacheTtlMs,
 });
 
 const sha256 = new Sha256Service({
@@ -41,9 +45,14 @@ const sha256 = new Sha256Service({
   concurrency: config.sha256Concurrency,
 });
 
+const sha256Jobs = new Sha256JobService({
+  storage,
+  sha256,
+  basePath: config.storage.basePath,
+});
+
 const accounts = new AccountService({
   db,
-  adminEmails: config.accounts.adminEmails,
   superAdminEmails: config.accounts.superAdminEmails,
   tokenTtlDays: config.accounts.tokenTtlDays,
 });
@@ -54,19 +63,33 @@ const verification = new VerificationService({
   db,
   mail: mailSender,
   emailExists: (email) => accounts.emailExists(email),
+  secret: config.apiKey,
 });
 
 const serviceState = new ServiceStateStore({ db });
+
+const audit = new AuditService({ db });
 
 const mails = new MailService({ db });
 
 const chartRegistry = new ChartRegistry({ db });
 
+const cloudJobs = new CloudJobService({
+  db,
+  storage,
+  basePath: config.storage.basePath,
+  chartTracker: chartRegistry,
+});
+cloudJobs.recoverInterrupted();
+
+const streamIdleTimeoutMs = config.streamIdleTimeoutMs ?? 60_000;
+
 const cloud = new CloudService({
   storage,
   basePath: config.storage.basePath,
   uploadMaxBytes: config.cloud.uploadMaxBytes,
-  chartTracker: chartRegistry,
+  streamIdleTimeoutMs,
+  jobs: cloudJobs,
 });
 
 const charts = new ChartService({
@@ -74,18 +97,21 @@ const charts = new ChartService({
   registry: chartRegistry,
   basePath: config.storage.basePath,
   uploadMaxBytes: config.cloud.uploadMaxBytes,
+  streamIdleTimeoutMs,
 });
 
 const app = await buildApp({
   config,
   storage,
   sha256,
+  sha256Jobs,
   accounts,
   verification,
   mails,
   cloud,
   charts,
   serviceState,
+  audit,
 });
 
 const mailCleanupTimer = setInterval(() => {
