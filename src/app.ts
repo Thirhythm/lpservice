@@ -12,18 +12,24 @@ import { registerDashboardRoutes } from "./dashboard-routes.js";
 import { registerMailRoutes } from "./mail-routes.js";
 import { MailError, type MailService } from "./mails.js";
 import { ModuleError, resolveModule } from "./modules.js";
-import { OpenListError, type OpenListCloudApi } from "./openlist.js";
-import { buildDownloadUrl, displayOpenlistPath, joinOpenlistPath } from "./paths.js";
+import {
+  buildDownloadUrl,
+  displayStoragePath,
+  joinStoragePath,
+  normalizeStoragePath,
+  stripStorageBasePath,
+} from "./paths.js";
 import { resolveDownloadBase } from "./request-url.js";
 import type { ServiceStateStore } from "./service-state.js";
 import { HashComputationError, type Sha256Service } from "./sha256.js";
+import { StorageError, type StorageBackend } from "./storage.js";
 import { registerSuperAdminRoutes } from "./superadmin-routes.js";
 import { SystemMetricsService } from "./system-metrics.js";
 import { VerificationError, type VerificationService } from "./verification.js";
 
 export interface AppDependencies {
   config: Config;
-  openlist: OpenListCloudApi;
+  storage: StorageBackend;
   sha256: Sha256Service;
   accounts: AccountService;
   verification: VerificationService;
@@ -39,11 +45,11 @@ interface ModuleQuery {
 }
 
 export async function buildApp(dependencies: AppDependencies): Promise<FastifyInstance> {
-  const { config, openlist, sha256, accounts, verification, mails, cloud, charts, serviceState } =
+  const { config, storage, sha256, accounts, verification, mails, cloud, charts, serviceState } =
     dependencies;
   const systemMetrics =
     dependencies.systemMetrics ??
-    new SystemMetricsService({ diskRoot: config.openlist.localRoot });
+    new SystemMetricsService({ diskRoot: config.metricsDiskRoot });
   const app = Fastify({
     logger: {
       level: process.env.LOG_LEVEL ?? "info",
@@ -59,8 +65,8 @@ export async function buildApp(dependencies: AppDependencies): Promise<FastifyIn
   const guard = createApiKeyGuard(config.apiKey, serviceState);
   app.addHook("onRequest", createGlobalApiKeyGuard(config.apiKey, accounts));
 
-  // Cloud uploads stream raw binary bodies straight to OpenList instead of
-  // buffering them in memory.
+  // Cloud uploads stream raw binary bodies straight to object storage instead
+  // of buffering them in memory.
   app.addContentTypeParser("*", (_request, payload, done) => {
     done(null, payload);
   });
@@ -75,7 +81,7 @@ export async function buildApp(dependencies: AppDependencies): Promise<FastifyIn
     cloud,
     serviceState,
     config.cloud.uploadMaxBytes,
-    config.openlist.publicUrl,
+    config.storage.publicUrl,
   );
   registerChartRoutes(
     app,
@@ -83,32 +89,55 @@ export async function buildApp(dependencies: AppDependencies): Promise<FastifyIn
     charts,
     serviceState,
     config.cloud.uploadMaxBytes,
-    config.openlist.publicUrl,
+    config.storage.publicUrl,
   );
   registerAdminUserRoutes(app, accounts, serviceState);
   registerSuperAdminRoutes(app, accounts, serviceState);
   registerDashboardRoutes(app, accounts, serviceState, systemMetrics);
 
+  app.get("/d/*", async (request, reply) => {
+    const fullPath = resolveDownloadPath(request.raw.url, config.storage.basePath);
+    const range = headerString(request.headers.range);
+    const controller = new AbortController();
+    request.raw.once("aborted", () => controller.abort());
+    request.raw.once("close", () => {
+      if (!request.raw.readableEnded) controller.abort();
+    });
+
+    const download = await storage.download(fullPath, {
+      range,
+      signal: controller.signal,
+    });
+    reply.header("Cache-Control", "private, max-age=0");
+    reply.header("Accept-Ranges", "bytes");
+    if (download.contentType) reply.header("Content-Type", download.contentType);
+    if (download.contentLength) reply.header("Content-Length", download.contentLength);
+    if (download.contentRange) reply.header("Content-Range", download.contentRange);
+    if (download.etag) reply.header("ETag", download.etag);
+    if (download.lastModified) reply.header("Last-Modified", download.lastModified);
+    return reply.code(download.status).send(download.body);
+  });
+
   app.get("/api/download", { preHandler: guard }, async (request, reply) => {
     reply.header("Cache-Control", "no-store");
     const module = resolveModule(
       (request.query as ModuleQuery).module,
-      config.openlist.basePath,
+      config.storage.basePath,
     );
 
-    const siteUrl = resolveDownloadBase(request, config.openlist.publicUrl);
-    const files = await openlist.listFiles(module.openlistPath);
+    const siteUrl = resolveDownloadBase(request, config.storage.publicUrl);
+    const files = await storage.listFiles(module.storagePath);
 
     const items = files
       .filter((file) => !file.is_dir)
       .map((file) => {
-        const fullPath = joinOpenlistPath(module.openlistPath, file.name);
+        const fullPath = joinStoragePath(module.storagePath, file.name);
         return {
           name: file.name,
-          path: displayOpenlistPath(fullPath),
+          path: displayStoragePath(fullPath),
           size: file.size,
           modified: file.modified ?? "",
-          url: buildDownloadUrl(siteUrl, fullPath, file.sign),
+          url: buildDownloadUrl(siteUrl, fullPath),
         };
       })
       .sort(compareByName);
@@ -120,21 +149,21 @@ export async function buildApp(dependencies: AppDependencies): Promise<FastifyIn
     reply.header("Cache-Control", "no-store");
     const module = resolveModule(
       (request.query as ModuleQuery).module,
-      config.openlist.basePath,
+      config.storage.basePath,
     );
 
-    const files = (await openlist.listFiles(module.openlistPath)).filter(
+    const files = (await storage.listFiles(module.storagePath)).filter(
       (file) => !file.is_dir,
     );
     const inputs = files.map((file) => ({
-      path: joinOpenlistPath(module.openlistPath, file.name),
+      path: joinStoragePath(module.storagePath, file.name),
       file,
     }));
 
     const hashes = await sha256.getHashes(inputs);
     try {
       await sha256.finalize(
-        module.openlistPath,
+        module.storagePath,
         inputs.map((input) => input.path),
       );
     } catch (error) {
@@ -144,7 +173,7 @@ export async function buildApp(dependencies: AppDependencies): Promise<FastifyIn
     const items = inputs
       .map(({ path, file }) => ({
         name: file.name,
-        path: displayOpenlistPath(path),
+        path: displayStoragePath(path),
         size: file.size,
         modified: file.modified ?? "",
         sha256: hashes.get(path) ?? "",
@@ -158,10 +187,10 @@ export async function buildApp(dependencies: AppDependencies): Promise<FastifyIn
     if (error instanceof ModuleError) {
       return reply.code(400).send({ error: "invalid_module", message: error.message });
     }
-    if (error instanceof OpenListError) {
+    if (error instanceof StorageError) {
       const status = error.status >= 400 && error.status <= 599 ? error.status : 502;
       return reply.code(status).send({
-        error: status === 404 ? "not_found" : "openlist_error",
+        error: status === 404 ? "not_found" : "storage_error",
         message: error.message,
       });
     }
@@ -211,6 +240,40 @@ export async function buildApp(dependencies: AppDependencies): Promise<FastifyIn
   });
 
   return app;
+}
+
+function resolveDownloadPath(rawUrl: string | undefined, basePath: string): string {
+  const pathname = (rawUrl ?? "").split("?", 1)[0] ?? "";
+  if (!pathname.startsWith("/d/")) {
+    throw new StorageError("invalid download path", 400);
+  }
+  const encoded = pathname.slice("/d/".length);
+  if (encoded === "") throw new StorageError("invalid download path", 400);
+
+  let decoded: string;
+  try {
+    decoded = encoded
+      .split("/")
+      .map((segment) => decodeURIComponent(segment))
+      .join("/");
+  } catch {
+    throw new StorageError("invalid download path", 400);
+  }
+
+  const full = normalizeStoragePath(`/${decoded}`);
+  if (full === "/") throw new StorageError("invalid download path", 400);
+  try {
+    stripStorageBasePath(basePath, full);
+  } catch {
+    throw new StorageError("file not found", 404);
+  }
+  return full;
+}
+
+function headerString(value: string | string[] | undefined): string | undefined {
+  if (typeof value === "string") return value;
+  if (Array.isArray(value) && typeof value[0] === "string") return value[0];
+  return undefined;
 }
 
 function compareByName<T extends { name: string }>(left: T, right: T): number {

@@ -3,18 +3,18 @@ import {
   buildDownloadUrl,
   cloudDisplayPath,
   isValidEntryName,
-  joinOpenlistPath,
-  normalizeOpenlistPath,
-  parentOpenlistPath,
-  resolveCloudOpenlistPath,
+  joinStoragePath,
+  normalizeStoragePath,
+  parentStoragePath,
+  resolveCloudStoragePath,
 } from "./paths.js";
 import type {
-  OpenListCloudApi,
-  OpenListDirectoryEntry,
-  OpenListFileObject,
-  OpenListSearchEntry,
-  OpenListTransferOptions,
-} from "./openlist.js";
+  StorageBackend,
+  StorageDirectoryEntry,
+  StorageFileObject,
+  StorageSearchEntry,
+  StorageTransferOptions,
+} from "./storage.js";
 
 const MAX_PATH_LENGTH = 4096;
 const MAX_NAMES = 1000;
@@ -55,11 +55,17 @@ export interface CloudAccess {
 export const FULL_CLOUD_ACCESS: CloudAccess = { reviewer: false };
 export const REVIEWER_CLOUD_ACCESS: CloudAccess = { reviewer: true };
 
+export interface CloudChartTracker {
+  renamePath(oldPath: string, newPath: string): void;
+  copyPath(srcPath: string, dstPath: string): void;
+  removeTree(path: string): void;
+}
+
 export interface CloudServiceOptions {
-  openlist: OpenListCloudApi;
+  storage: StorageBackend;
   basePath: string;
   uploadMaxBytes: number;
-  taskTimeoutMs: number;
+  chartTracker?: CloudChartTracker;
 }
 
 export class CloudError extends Error {
@@ -74,18 +80,18 @@ export class CloudError extends Error {
 }
 
 export class CloudService {
-  private readonly openlist: OpenListCloudApi;
+  private readonly storage: StorageBackend;
   private readonly basePath: string;
   private readonly reviewerRoot: string;
   private readonly uploadMaxBytes: number;
-  private readonly taskTimeoutMs: number;
+  private readonly chartTracker?: CloudChartTracker;
 
   constructor(options: CloudServiceOptions) {
-    this.openlist = options.openlist;
-    this.basePath = normalizeOpenlistPath(options.basePath);
-    this.reviewerRoot = joinOpenlistPath(this.basePath, "/SongPackages");
+    this.storage = options.storage;
+    this.basePath = normalizeStoragePath(options.basePath);
+    this.reviewerRoot = joinStoragePath(this.basePath, "/SongPackages");
     this.uploadMaxBytes = options.uploadMaxBytes;
-    this.taskTimeoutMs = options.taskTimeoutMs;
+    this.chartTracker = options.chartTracker;
   }
 
   async list(
@@ -104,14 +110,14 @@ export class CloudService {
     const perPage = requireInteger(params.perPage ?? DEFAULT_PER_PAGE, "perPage", 0, MAX_PER_PAGE);
 
     const [listing, siteUrl] = await Promise.all([
-      this.openlist.listDirectory(full, { page, perPage, refresh: params.refresh ?? false }),
+      this.storage.listDirectory(full, { page, perPage, refresh: params.refresh ?? false }),
       this.resolveSiteUrl(params.siteUrl),
     ]);
 
     return {
       path: this.display(full),
       files: listing.content.map((file) =>
-        this.toEntryAt(joinOpenlistPath(full, file.name), file, siteUrl),
+        this.toEntryAt(joinStoragePath(full, file.name), file, siteUrl),
       ),
       total: listing.total,
       write: listing.write,
@@ -126,7 +132,7 @@ export class CloudService {
     const full = this.resolve(params.path);
     this.checkAccess(full, access);
     const [info, siteUrl] = await Promise.all([
-      this.openlist.getInfo(full),
+      this.storage.getInfo(full),
       this.resolveSiteUrl(params.siteUrl),
     ]);
     return { file: this.toEntryAt(full, info, siteUrl) };
@@ -138,7 +144,7 @@ export class CloudService {
   ): Promise<{ path: string; dirs: CloudDirEntry[] }> {
     const full = this.resolve(params.path);
     this.checkAccess(full, access);
-    const items = await this.openlist.getDirectories(full);
+    const items = await this.storage.getDirectories(full);
 
     const seen = new Set<string>();
     const dirs: CloudDirEntry[] = [];
@@ -185,7 +191,7 @@ export class CloudService {
       MAX_SEARCH_PER_PAGE,
     );
 
-    const result = await this.openlist.search(parent, keywords, { scope, page, perPage });
+    const result = await this.storage.search(parent, keywords, { scope, page, perPage });
 
     const files: CloudEntry[] = [];
     for (const item of result.content) {
@@ -199,9 +205,9 @@ export class CloudService {
     const input = requireObject(body);
     const parent = this.resolve(optionalString(input.parent, "parent"));
     const name = requireEntryName(input.name);
-    const full = joinOpenlistPath(parent, name);
+    const full = joinStoragePath(parent, name);
 
-    await this.openlist.makeDirectory(full);
+    await this.storage.makeDirectory(full);
     return { ok: true, path: this.display(full) };
   }
 
@@ -215,8 +221,10 @@ export class CloudService {
     const name = requireEntryName(input.name);
     const overwrite = optionalBoolean(input.overwrite, "overwrite", false);
 
-    await this.openlist.rename(full, name, overwrite);
-    return { ok: true, path: this.display(joinOpenlistPath(parentOpenlistPath(full), name)) };
+    await this.storage.rename(full, name, overwrite);
+    const nextFull = joinStoragePath(parentStoragePath(full), name);
+    this.chartTracker?.renamePath(this.display(full), this.display(nextFull));
+    return { ok: true, path: this.display(nextFull) };
   }
 
   async move(body: unknown, access: CloudAccess): Promise<{ ok: true; count: number }> {
@@ -237,11 +245,14 @@ export class CloudService {
     this.checkAccess(dir, access);
     if (access.reviewer) {
       for (const name of names) {
-        await this.ensureFile(joinOpenlistPath(dir, name), access);
+        await this.ensureFile(joinStoragePath(dir, name), access);
       }
     }
 
-    await this.openlist.remove(dir, names);
+    await this.storage.remove(dir, names);
+    for (const name of names) {
+      this.chartTracker?.removeTree(this.display(joinStoragePath(dir, name)));
+    }
     return { ok: true, count: names.length };
   }
 
@@ -294,12 +305,11 @@ export class CloudService {
       : controller.signal;
 
     try {
-      await this.openlist.upload(full, limiter, {
+      await this.storage.upload(full, limiter, {
         length,
         overwrite: params.overwrite ?? false,
         sha256: params.sha256,
         signal,
-        taskTimeoutMs: this.taskTimeoutMs,
       });
     } catch (error) {
       limiter.destroy();
@@ -333,7 +343,7 @@ export class CloudService {
       );
     }
     for (const name of names) {
-      const source = joinOpenlistPath(srcDir, name);
+      const source = joinStoragePath(srcDir, name);
       if (dstDir === source || dstDir.startsWith(`${source}/`)) {
         throw new CloudError(400, "invalid_input", `cannot ${kind} '${name}' into itself`);
       }
@@ -341,14 +351,21 @@ export class CloudService {
     }
 
     if (kind === "move") {
-      await this.openlist.move(srcDir, dstDir, names, options);
+      await this.storage.move(srcDir, dstDir, names, options);
     } else {
-      await this.openlist.copy(srcDir, dstDir, names, options);
+      await this.storage.copy(srcDir, dstDir, names, options);
+    }
+
+    for (const name of names) {
+      const from = this.display(joinStoragePath(srcDir, name));
+      const to = this.display(joinStoragePath(dstDir, name));
+      if (kind === "move") this.chartTracker?.renamePath(from, to);
+      else this.chartTracker?.copyPath(from, to);
     }
     return { ok: true, count: names.length };
   }
 
-  private transferOptions(input: Record<string, unknown>): OpenListTransferOptions {
+  private transferOptions(input: Record<string, unknown>): StorageTransferOptions {
     const overwrite = optionalBoolean(input.overwrite, "overwrite", false);
     const skipExisting = optionalBoolean(input.skipExisting, "skipExisting", false);
     if (overwrite && skipExisting) {
@@ -362,12 +379,11 @@ export class CloudService {
       overwrite,
       skipExisting,
       merge: optionalBoolean(input.merge, "merge", false),
-      taskTimeoutMs: this.taskTimeoutMs,
     };
   }
 
   private resolveSiteUrl(siteUrl?: string): Promise<string> {
-    return siteUrl ? Promise.resolve(siteUrl) : this.openlist.getSiteUrl();
+    return siteUrl ? Promise.resolve(siteUrl) : this.storage.getSiteUrl();
   }
 
   private checkAccess(fullPath: string, access: CloudAccess): void {
@@ -391,7 +407,7 @@ export class CloudService {
   private async ensureFile(fullPath: string, access: CloudAccess): Promise<void> {
     if (!access.reviewer) return;
     this.checkAccess(fullPath, access);
-    const info = await this.openlist.getInfo(fullPath);
+    const info = await this.storage.getInfo(fullPath);
     if (info.is_dir) {
       throw new CloudError(
         403,
@@ -409,7 +425,7 @@ export class CloudService {
       throw new CloudError(400, "invalid_path", "path is too long");
     }
     try {
-      return resolveCloudOpenlistPath(this.basePath, raw);
+      return resolveCloudStoragePath(this.basePath, raw);
     } catch {
       throw new CloudError(400, "invalid_path", "path is invalid");
     }
@@ -423,7 +439,7 @@ export class CloudService {
     }
   }
 
-  private toEntryAt(fullPath: string, file: OpenListFileObject, siteUrl: string): CloudEntry {
+  private toEntryAt(fullPath: string, file: StorageFileObject, siteUrl: string): CloudEntry {
     return {
       name: file.name || fullPath.slice(fullPath.lastIndexOf("/") + 1),
       path: this.display(fullPath),
@@ -432,26 +448,26 @@ export class CloudService {
       modified: file.modified ?? "",
       created: file.created ?? "",
       type: typeof file.type === "number" ? file.type : file.is_dir ? 1 : 0,
-      hashInfo: file.hash_info ?? null,
-      url: file.is_dir ? null : buildDownloadUrl(siteUrl, fullPath, file.sign),
+      hashInfo: null,
+      url: file.is_dir ? null : buildDownloadUrl(siteUrl, fullPath),
     };
   }
 
   private searchEntry(
     parent: string,
-    item: OpenListSearchEntry,
+    item: StorageSearchEntry,
     access: CloudAccess,
   ): CloudEntry | null {
     let itemParent = parent;
     if (typeof item.parent === "string" && item.parent !== "") {
       try {
-        itemParent = normalizeOpenlistPath(item.parent);
+        itemParent = normalizeStoragePath(item.parent);
         this.display(itemParent);
       } catch {
         return null;
       }
     }
-    const full = joinOpenlistPath(itemParent, item.name);
+    const full = joinStoragePath(itemParent, item.name);
     try {
       this.display(full);
       this.checkAccess(full, access);
@@ -471,19 +487,19 @@ export class CloudService {
     };
   }
 
-  private directoryItemPath(defaultParent: string, item: OpenListDirectoryEntry): string | null {
+  private directoryItemPath(defaultParent: string, item: StorageDirectoryEntry): string | null {
     const candidates: string[] = [];
     if (typeof item.path === "string" && item.path !== "") candidates.push(item.path);
     if (typeof item.parent === "string" && item.parent !== "") {
-      candidates.push(joinOpenlistPath(item.parent, item.name));
+      candidates.push(joinStoragePath(item.parent, item.name));
     }
     if (candidates.length === 0) {
-      candidates.push(joinOpenlistPath(defaultParent, item.name));
+      candidates.push(joinStoragePath(defaultParent, item.name));
     }
 
     for (const candidate of candidates) {
       try {
-        const full = normalizeOpenlistPath(candidate);
+        const full = normalizeStoragePath(candidate);
         this.display(full);
         return full;
       } catch {

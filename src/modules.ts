@@ -1,11 +1,11 @@
-import { joinOpenlistPath } from "./paths.js";
+import { joinStoragePath } from "./paths.js";
 
 export interface ModuleDefinition {
-  readonly openlistPath: string;
+  readonly storagePath: string;
 }
 
 export const MODULES = {
-  sympathy: { openlistPath: "SongPackages/Sympathy" },
+  sympathy: { storagePath: "SongPackages/Sympathy" },
 } as const satisfies Readonly<Record<string, ModuleDefinition>>;
 
 export type ModuleName = keyof typeof MODULES;
@@ -20,7 +20,7 @@ export class ModuleError extends Error {
 export function resolveModule(
   rawName: unknown,
   basePath: string,
-): { name: ModuleName; openlistPath: string } {
+): { name: ModuleName; storagePath: string } {
   const validValues = Object.keys(MODULES).join(", ");
   if (typeof rawName !== "string" || rawName.trim() === "") {
     throw new ModuleError(`module is required; valid values: ${validValues}`);
@@ -32,6 +32,6 @@ export function resolveModule(
   const moduleName = name as ModuleName;
   return {
     name: moduleName,
-    openlistPath: joinOpenlistPath(basePath, MODULES[moduleName].openlistPath),
+    storagePath: joinStoragePath(basePath, MODULES[moduleName].storagePath),
   };
 }

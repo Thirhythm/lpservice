@@ -1,17 +1,16 @@
-import { extractSha256, sha256LocalFile, type HashCache } from "./hash.js";
-import type { OpenListFileObject } from "./openlist.js";
-import { resolveLocalPath } from "./paths.js";
+import { createHash } from "node:crypto";
+import type { HashCache } from "./hash.js";
+import type { StorageBackend, StorageFileObject } from "./storage.js";
 
 export interface Sha256ServiceOptions {
   cache: HashCache;
-  localRoot: string;
-  basePath: string;
+  storage: StorageBackend;
   concurrency: number;
 }
 
 export interface HashInput {
   path: string;
-  file: OpenListFileObject;
+  file: StorageFileObject;
 }
 
 export class HashComputationError extends Error {
@@ -41,30 +40,19 @@ export class Sha256Service {
     await this.options.cache.save();
   }
 
-  private async getHash(openlistPath: string, file: OpenListFileObject): Promise<string> {
+  private async getHash(storagePath: string, file: StorageFileObject): Promise<string> {
     const modified = file.modified ?? "";
-    const cached = this.options.cache.get(openlistPath, file.size, modified);
+    const cached = this.options.cache.get(storagePath, file.size, modified);
     if (cached) return cached;
 
-    const dedupeKey = `${openlistPath}|${file.size}|${modified}`;
+    const dedupeKey = `${storagePath}|${file.size}|${modified}`;
     const running = this.inflight.get(dedupeKey);
     if (running) return running;
 
     const task = (async () => {
-      const fromOpenList = extractSha256(file);
-      if (fromOpenList) {
-        this.options.cache.set(openlistPath, file.size, modified, fromOpenList);
-        return fromOpenList;
-      }
-
-      const localPath = resolveLocalPath(
-        this.options.localRoot,
-        this.options.basePath,
-        openlistPath,
-      );
       let computed: { sha256: string; size: number };
       try {
-        computed = await sha256LocalFile(localPath);
+        computed = await sha256StorageObject(this.options.storage, storagePath);
       } catch (error) {
         throw new HashComputationError(`failed to compute SHA256 for ${file.name}`, {
           cause: error,
@@ -77,7 +65,7 @@ export class Sha256Service {
         );
       }
 
-      this.options.cache.set(openlistPath, file.size, modified, computed.sha256);
+      this.options.cache.set(storagePath, file.size, modified, computed.sha256);
       return computed.sha256;
     })();
 
@@ -88,6 +76,21 @@ export class Sha256Service {
       this.inflight.delete(dedupeKey);
     }
   }
+}
+
+async function sha256StorageObject(
+  storage: StorageBackend,
+  storagePath: string,
+): Promise<{ sha256: string; size: number }> {
+  const download = await storage.download(storagePath);
+  const hash = createHash("sha256");
+  let size = 0;
+  for await (const chunk of download.body) {
+    const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk as Uint8Array);
+    hash.update(buffer);
+    size += buffer.length;
+  }
+  return { sha256: hash.digest("hex"), size };
 }
 
 async function mapLimit<T, R>(

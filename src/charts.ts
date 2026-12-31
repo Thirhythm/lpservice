@@ -3,18 +3,18 @@ import { mkdtemp, open, rm } from "node:fs/promises";
 import type { Readable } from "node:stream";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { ChartPackageError, readChartMetadata } from "./chart-package.js";
-import { OpenListError, type OpenListCloudApi, type OpenListFileObject } from "./openlist.js";
+import { ChartPackageError, readChartMetadata, readChartMetadataFromReader } from "./chart-package.js";
+import type { ChartRegistry, ChartStatus } from "./chart-registry.js";
 import {
   buildDownloadUrl,
   cloudDisplayPath,
   ENTRY_NAME_MAX_BYTES,
   isValidEntryName,
-  joinOpenlistPath,
-  parentOpenlistPath,
-  resolveCloudOpenlistPath,
-  resolveLocalPath,
+  joinStoragePath,
+  parentStoragePath,
+  resolveCloudStoragePath,
 } from "./paths.js";
+import { StorageError, type StorageBackend } from "./storage.js";
 import { normalizeUsername } from "./validation.js";
 
 const CHART_ROOT_STATUS = {
@@ -22,12 +22,6 @@ const CHART_ROOT_STATUS = {
   Sympathy: "published",
   Album: "published",
 } as const;
-
-const MAX_DEPTH = 8;
-const MAX_FILES = 5000;
-const METADATA_CONCURRENCY = 4;
-
-export type ChartStatus = (typeof CHART_ROOT_STATUS)[keyof typeof CHART_ROOT_STATUS];
 
 export interface ChartRecord {
   name: string;
@@ -41,11 +35,11 @@ export interface ChartRecord {
 }
 
 export interface ChartServiceOptions {
-  openlist: OpenListCloudApi;
-  localRoot: string;
+  storage: StorageBackend;
+  registry: ChartRegistry;
   basePath: string;
   uploadMaxBytes: number;
-  taskTimeoutMs: number;
+  now?: () => Date;
 }
 
 export interface ChartUploadParams {
@@ -72,29 +66,23 @@ interface ChartRoot {
   status: ChartStatus;
 }
 
-interface ChartCandidate {
-  path: string;
-  file: OpenListFileObject;
-  status: ChartStatus;
-}
-
 export class ChartService {
-  private readonly openlist: OpenListCloudApi;
-  private readonly localRoot: string;
+  private readonly storage: StorageBackend;
+  private readonly registry: ChartRegistry;
   private readonly basePath: string;
   private readonly uploadMaxBytes: number;
-  private readonly taskTimeoutMs: number;
+  private readonly now: () => Date;
   private readonly roots: ChartRoot[];
 
   constructor(options: ChartServiceOptions) {
-    this.openlist = options.openlist;
-    this.localRoot = options.localRoot;
+    this.storage = options.storage;
+    this.registry = options.registry;
     this.basePath = options.basePath;
     this.uploadMaxBytes = options.uploadMaxBytes;
-    this.taskTimeoutMs = options.taskTimeoutMs;
+    this.now = options.now ?? (() => new Date());
     this.roots = (Object.keys(CHART_ROOT_STATUS) as ChartRoot["name"][]).map((name) => ({
       name,
-      path: joinOpenlistPath(this.basePath, `/SongPackages/${name}`),
+      path: joinStoragePath(this.basePath, `/SongPackages/${name}`),
       status: CHART_ROOT_STATUS[name],
     }));
   }
@@ -103,47 +91,26 @@ export class ChartService {
     username: string,
     siteUrlOverride?: string,
   ): Promise<{ charts: ChartRecord[]; skipped: number }> {
-    const target = normalizeUsername(username);
-    const candidates: ChartCandidate[] = [];
+    const records = this.registry.listByCreator(username);
+    const siteUrl = siteUrlOverride ?? (await this.storage.getSiteUrl());
 
-    for (const root of this.roots) {
-      const found: Array<{ path: string; file: OpenListFileObject }> = [];
-      await this.collectPackages(root.path, 0, found);
-      for (const item of found) {
-        candidates.push({ ...item, status: root.status });
-      }
-    }
-
-    const [siteUrl, evaluated] = await Promise.all([
-      siteUrlOverride ? Promise.resolve(siteUrlOverride) : this.openlist.getSiteUrl(),
-      this.evaluateCandidates(candidates),
-    ]);
-
-    const charts: ChartRecord[] = [];
-    for (const { candidate, metadata } of evaluated) {
-      if (!metadata || metadata.creator === "") continue;
-      if (normalizeUsername(metadata.creator) !== target) continue;
-      charts.push({
-        name: candidate.file.name,
-        path: this.display(candidate.path),
-        title: metadata.title || candidate.file.name,
-        creator: metadata.creator,
-        size: candidate.file.size,
-        modified: candidate.file.modified ?? "",
-        status: candidate.status,
-        url: buildDownloadUrl(siteUrl, candidate.path, candidate.file.sign),
-      });
-    }
+    const charts: ChartRecord[] = records.map((record) => ({
+      name: record.name,
+      path: record.path,
+      title: record.title,
+      creator: record.creator,
+      size: record.size,
+      modified: record.modified,
+      status: record.status,
+      url: buildDownloadUrl(siteUrl, joinStoragePath(this.basePath, record.path)),
+    }));
 
     charts.sort(
       (left, right) =>
         right.modified.localeCompare(left.modified) || left.name.localeCompare(right.name, "zh-CN"),
     );
 
-    return {
-      charts,
-      skipped: evaluated.filter((item) => item.metadata === null).length,
-    };
+    return { charts, skipped: 0 };
   }
 
   async upload(params: ChartUploadParams): Promise<{
@@ -183,18 +150,29 @@ export class ChartService {
 
       const existing = await this.listPackageNames(pending.path);
       const targetName = resolveUniqueName(originalName, existing);
-      const targetPath = joinOpenlistPath(pending.path, targetName);
-      await this.openlist.upload(targetPath, createReadStream(tempFile), {
+      const targetPath = joinStoragePath(pending.path, targetName);
+      await this.storage.upload(targetPath, createReadStream(tempFile), {
         length: received,
         overwrite: false,
-        taskTimeoutMs: this.taskTimeoutMs,
+      });
+
+      const displayPath = this.display(targetPath);
+      const title = metadata.title || targetName;
+      this.registry.add({
+        path: displayPath,
+        name: targetName,
+        title,
+        creator: metadata.creator,
+        size: received,
+        modified: this.now().toISOString(),
+        status: "pending",
       });
 
       return {
         ok: true,
         name: targetName,
-        path: this.display(targetPath),
-        title: metadata.title || targetName,
+        path: displayPath,
+        title,
         renamed: targetName !== originalName,
       };
     } finally {
@@ -211,7 +189,7 @@ export class ChartService {
     }
     let full: string;
     try {
-      full = resolveCloudOpenlistPath(this.basePath, input.path);
+      full = resolveCloudStoragePath(this.basePath, input.path);
     } catch {
       throw new ChartError(400, "invalid_input", "谱面路径无效");
     }
@@ -223,74 +201,49 @@ export class ChartService {
       throw new ChartError(403, "forbidden", "只能删除谱面目录中的文件");
     }
 
-    let metadata;
+    const displayPath = this.display(full);
+    const record = this.registry.findByPath(displayPath);
+    if (record) {
+      if (normalizeUsername(record.creator) !== normalizeUsername(username)) {
+        throw new ChartError(403, "forbidden", "只能删除自己上传的谱面");
+      }
+      await this.storage.remove(parentStoragePath(full), [name]);
+      this.registry.remove(displayPath);
+      return { ok: true, path: displayPath };
+    }
+
+    let creator: string;
     try {
-      metadata = await readChartMetadata(
-        resolveLocalPath(this.localRoot, this.basePath, full),
-      );
+      const info = await this.storage.getInfo(full);
+      if (info.is_dir) throw new ChartError(404, "chart_not_found", "谱面文件不存在");
+      const metadata = await readChartMetadataFromReader({
+        size: info.size,
+        read: (position, length) => this.storage.readRange(full, position, length),
+      });
+      creator = metadata.creator;
     } catch (error) {
-      if (isMissingFile(error)) {
+      if (error instanceof ChartError) throw error;
+      if (error instanceof StorageError && error.status === 404) {
         throw new ChartError(404, "chart_not_found", "谱面文件不存在");
       }
       throw new ChartError(403, "forbidden", "无法验证谱面作者，不能删除");
     }
-    if (metadata.creator === "" || normalizeUsername(metadata.creator) !== normalizeUsername(username)) {
+    if (creator === "" || normalizeUsername(creator) !== normalizeUsername(username)) {
       throw new ChartError(403, "forbidden", "只能删除自己上传的谱面");
     }
 
-    await this.openlist.remove(parentOpenlistPath(full), [name]);
-    return { ok: true, path: this.display(full) };
-  }
-
-  private async collectPackages(
-    directory: string,
-    depth: number,
-    out: Array<{ path: string; file: OpenListFileObject }>,
-  ): Promise<void> {
-    if (depth > MAX_DEPTH || out.length >= MAX_FILES) return;
-
-    let files: OpenListFileObject[];
-    try {
-      files = await this.openlist.listFiles(directory);
-    } catch (error) {
-      if (isMissingPath(error)) return;
-      throw error;
-    }
-
-    for (const file of files) {
-      if (out.length >= MAX_FILES) return;
-      const full = joinOpenlistPath(directory, file.name);
-      if (file.is_dir) {
-        await this.collectPackages(full, depth + 1, out);
-      } else if (isLpzName(file.name)) {
-        out.push({ path: full, file });
-      }
-    }
-  }
-
-  private async evaluateCandidates(
-    candidates: ChartCandidate[],
-  ): Promise<Array<{ candidate: ChartCandidate; metadata: Awaited<ReturnType<typeof readChartMetadata>> | null }>> {
-    return mapLimit(candidates, METADATA_CONCURRENCY, async (candidate) => {
-      try {
-        const metadata = await readChartMetadata(
-          resolveLocalPath(this.localRoot, this.basePath, candidate.path),
-        );
-        return { candidate, metadata };
-      } catch {
-        return { candidate, metadata: null };
-      }
-    });
+    await this.storage.remove(parentStoragePath(full), [name]);
+    this.registry.remove(displayPath);
+    return { ok: true, path: displayPath };
   }
 
   private async listPackageNames(directory: string): Promise<Set<string>> {
-    let files: OpenListFileObject[];
+    let files;
     try {
-      files = await this.openlist.listFiles(directory);
+      files = await this.storage.listFiles(directory);
     } catch (error) {
-      if (!isMissingPath(error)) throw error;
-      await this.openlist.makeDirectory(directory);
-      files = [];
+      if (error instanceof StorageError && error.status === 404) return new Set();
+      throw error;
     }
     return new Set(files.map((file) => file.name.toLowerCase()));
   }
@@ -384,10 +337,6 @@ function isLpzName(name: string): boolean {
   return /\.lpz$/i.test(name);
 }
 
-function isMissingPath(error: unknown): boolean {
-  return error instanceof OpenListError && error.status === 404;
-}
-
 function isMissingFile(error: unknown): boolean {
   return Boolean(error) && typeof error === "object" && (error as { code?: unknown }).code === "ENOENT";
 }
@@ -401,27 +350,4 @@ function requireObject(value: unknown): Record<string, unknown> {
 
 function uploadTooLarge(maxBytes: number): ChartError {
   return new ChartError(413, "upload_too_large", `谱面文件不能超过 ${maxBytes} 字节`);
-}
-
-async function mapLimit<T, R>(
-  items: readonly T[],
-  limit: number,
-  operation: (item: T) => Promise<R>,
-): Promise<R[]> {
-  if (items.length === 0) return [];
-  const results = new Array<R>(items.length);
-  let cursor = 0;
-  const workers = Array.from(
-    { length: Math.max(1, Math.min(limit, items.length)) },
-    async () => {
-      for (;;) {
-        const index = cursor;
-        cursor += 1;
-        if (index >= items.length) return;
-        results[index] = await operation(items[index] as T);
-      }
-    },
-  );
-  await Promise.all(workers);
-  return results;
 }

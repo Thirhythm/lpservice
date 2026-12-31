@@ -1,13 +1,15 @@
 import { AccountService } from "./accounts.js";
 import { buildApp } from "./app.js";
+import { ChartRegistry } from "./chart-registry.js";
 import { ChartService } from "./charts.js";
 import { CloudService } from "./cloud.js";
 import { loadConfig } from "./config.js";
 import { openDatabase } from "./database.js";
 import { SmtpMailSender } from "./email.js";
 import { HashCache } from "./hash.js";
+import { HfBucketStorage } from "./hf-bucket.js";
 import { MAIL_CLEANUP_INTERVAL_MS, MailService } from "./mails.js";
-import { OpenListClient } from "./openlist.js";
+import { S3Client } from "./s3-client.js";
 import { ServiceStateStore } from "./service-state.js";
 import { Sha256Service } from "./sha256.js";
 import { VerificationService } from "./verification.js";
@@ -19,19 +21,23 @@ const db = openDatabase(config.accounts.dbPath);
 const cache = new HashCache(config.hashCachePath);
 await cache.load();
 
-const openlist = new OpenListClient({
-  baseUrl: config.openlist.baseUrl,
-  username: config.openlist.username,
-  password: config.openlist.password,
-  token: config.openlist.token,
-  timeoutMs: config.openlist.timeoutMs,
-  publicUrl: config.openlist.publicUrl,
+const s3 = new S3Client({
+  endpoint: config.storage.endpoint,
+  region: config.storage.region,
+  bucket: config.storage.bucket,
+  accessKeyId: config.storage.accessKeyId,
+  secretAccessKey: config.storage.secretAccessKey,
+  timeoutMs: config.storage.timeoutMs,
+});
+
+const storage = new HfBucketStorage({
+  client: s3,
+  publicUrl: config.storage.publicUrl,
 });
 
 const sha256 = new Sha256Service({
   cache,
-  localRoot: config.openlist.localRoot,
-  basePath: config.openlist.basePath,
+  storage,
   concurrency: config.sha256Concurrency,
 });
 
@@ -54,24 +60,25 @@ const serviceState = new ServiceStateStore({ db });
 
 const mails = new MailService({ db });
 
+const chartRegistry = new ChartRegistry({ db });
+
 const cloud = new CloudService({
-  openlist,
-  basePath: config.openlist.basePath,
+  storage,
+  basePath: config.storage.basePath,
   uploadMaxBytes: config.cloud.uploadMaxBytes,
-  taskTimeoutMs: config.cloud.taskTimeoutMs,
+  chartTracker: chartRegistry,
 });
 
 const charts = new ChartService({
-  openlist,
-  localRoot: config.openlist.localRoot,
-  basePath: config.openlist.basePath,
+  storage,
+  registry: chartRegistry,
+  basePath: config.storage.basePath,
   uploadMaxBytes: config.cloud.uploadMaxBytes,
-  taskTimeoutMs: config.cloud.taskTimeoutMs,
 });
 
 const app = await buildApp({
   config,
-  openlist,
+  storage,
   sha256,
   accounts,
   verification,

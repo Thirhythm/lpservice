@@ -29,9 +29,50 @@ interface CentralDirectoryEntry {
   localOffset: number;
 }
 
+export interface ChartDocumentReader {
+  readonly size: number;
+  read(position: number, length: number): Promise<Buffer>;
+}
+
 export async function readChartMetadata(filePath: string): Promise<ChartMetadata> {
-  const content = await readChartDocument(filePath);
+  const handle = await open(filePath, "r");
+  try {
+    const { size } = await handle.stat();
+    return await readChartMetadataFromReader(createFileReader(handle, size));
+  } finally {
+    await handle.close();
+  }
+}
+
+export async function readChartMetadataFromReader(
+  reader: ChartDocumentReader,
+): Promise<ChartMetadata> {
+  const content = await readChartDocument(reader);
   return parseChartDocument(content);
+}
+
+function createFileReader(
+  handle: Awaited<ReturnType<typeof open>>,
+  size: number,
+): ChartDocumentReader {
+  return {
+    size,
+    async read(position: number, length: number): Promise<Buffer> {
+      const buffer = Buffer.alloc(length);
+      let read = 0;
+      while (read < length) {
+        const { bytesRead } = await handle.read(
+          buffer,
+          read,
+          length - read,
+          position + read,
+        );
+        if (bytesRead === 0) break;
+        read += bytesRead;
+      }
+      return buffer.subarray(0, read);
+    },
+  };
 }
 
 export function parseChartDocument(content: Buffer): ChartMetadata {
@@ -56,83 +97,78 @@ export function parseChartDocument(content: Buffer): ChartMetadata {
   };
 }
 
-async function readChartDocument(filePath: string): Promise<Buffer> {
-  const handle = await open(filePath, "r");
-  try {
-    const { size } = await handle.stat();
-    if (size < EOCD_MIN_SIZE) {
-      throw new ChartPackageError("file is too small to be a .lpz archive");
-    }
-
-    const tailLength = Math.min(size, EOCD_MIN_SIZE + MAX_COMMENT_SIZE);
-    const tail = Buffer.alloc(tailLength);
-    await readExact(handle, tail, size - tailLength);
-
-    const eocdIndex = findEndOfCentralDirectory(tail);
-    if (eocdIndex < 0) {
-      throw new ChartPackageError("archive has no ZIP end-of-central-directory record");
-    }
-    const eocdOffset = size - tailLength + eocdIndex;
-
-    const totalEntries = tail.readUInt16LE(eocdIndex + 10);
-    const directorySize = tail.readUInt32LE(eocdIndex + 12);
-    const directoryOffset = tail.readUInt32LE(eocdIndex + 16);
-    if (
-      totalEntries === 0xffff ||
-      directorySize === 0xffffffff ||
-      directoryOffset === 0xffffffff
-    ) {
-      throw new ChartPackageError("ZIP64 archives are not supported");
-    }
-    if (directorySize === 0 || totalEntries === 0) {
-      throw new ChartPackageError("archive is empty");
-    }
-    if (directorySize > MAX_CENTRAL_DIRECTORY_BYTES) {
-      throw new ChartPackageError("archive central directory is too large");
-    }
-    if (directoryOffset + directorySize > eocdOffset) {
-      throw new ChartPackageError("archive central directory is corrupt");
-    }
-
-    const directory = Buffer.alloc(directorySize);
-    await readExact(handle, directory, directoryOffset);
-    const entry = selectChartEntry(
-      parseCentralDirectory(directory, totalEntries),
-    );
-
-    if (entry.uncompressedSize > MAX_CHART_BYTES) {
-      throw new ChartPackageError("chart.lp is too large");
-    }
-    if (entry.compressedSize > MAX_CHART_BYTES) {
-      throw new ChartPackageError("chart.lp is too large");
-    }
-
-    const localHeader = Buffer.alloc(30);
-    await readExact(handle, localHeader, entry.localOffset);
-    if (localHeader.readUInt32LE(0) !== LOCAL_FILE_SIGNATURE) {
-      throw new ChartPackageError("chart.lp local header is corrupt");
-    }
-    const dataOffset =
-      entry.localOffset + 30 + localHeader.readUInt16LE(26) + localHeader.readUInt16LE(28);
-    if (dataOffset + entry.compressedSize > size) {
-      throw new ChartPackageError("chart.lp data is truncated");
-    }
-
-    const data = Buffer.alloc(entry.compressedSize);
-    await readExact(handle, data, dataOffset);
-
-    if (entry.method === 0) return data;
-    if (entry.method === 8) {
-      try {
-        return inflateRawSync(data, { maxOutputLength: MAX_CHART_BYTES });
-      } catch {
-        throw new ChartPackageError("chart.lp could not be decompressed");
-      }
-    }
-    throw new ChartPackageError(`unsupported ZIP compression method ${entry.method}`);
-  } finally {
-    await handle.close();
+async function readChartDocument(reader: ChartDocumentReader): Promise<Buffer> {
+  const size = reader.size;
+  if (size < EOCD_MIN_SIZE) {
+    throw new ChartPackageError("file is too small to be a .lpz archive");
   }
+
+  const tailLength = Math.min(size, EOCD_MIN_SIZE + MAX_COMMENT_SIZE);
+  const tail = Buffer.alloc(tailLength);
+  await readExact(reader, tail, size - tailLength);
+
+  const eocdIndex = findEndOfCentralDirectory(tail);
+  if (eocdIndex < 0) {
+    throw new ChartPackageError("archive has no ZIP end-of-central-directory record");
+  }
+  const eocdOffset = size - tailLength + eocdIndex;
+
+  const totalEntries = tail.readUInt16LE(eocdIndex + 10);
+  const directorySize = tail.readUInt32LE(eocdIndex + 12);
+  const directoryOffset = tail.readUInt32LE(eocdIndex + 16);
+  if (
+    totalEntries === 0xffff ||
+    directorySize === 0xffffffff ||
+    directoryOffset === 0xffffffff
+  ) {
+    throw new ChartPackageError("ZIP64 archives are not supported");
+  }
+  if (directorySize === 0 || totalEntries === 0) {
+    throw new ChartPackageError("archive is empty");
+  }
+  if (directorySize > MAX_CENTRAL_DIRECTORY_BYTES) {
+    throw new ChartPackageError("archive central directory is too large");
+  }
+  if (directoryOffset + directorySize > eocdOffset) {
+    throw new ChartPackageError("archive central directory is corrupt");
+  }
+
+  const directory = Buffer.alloc(directorySize);
+  await readExact(reader, directory, directoryOffset);
+  const entry = selectChartEntry(
+    parseCentralDirectory(directory, totalEntries),
+  );
+
+  if (entry.uncompressedSize > MAX_CHART_BYTES) {
+    throw new ChartPackageError("chart.lp is too large");
+  }
+  if (entry.compressedSize > MAX_CHART_BYTES) {
+    throw new ChartPackageError("chart.lp is too large");
+  }
+
+  const localHeader = Buffer.alloc(30);
+  await readExact(reader, localHeader, entry.localOffset);
+  if (localHeader.readUInt32LE(0) !== LOCAL_FILE_SIGNATURE) {
+    throw new ChartPackageError("chart.lp local header is corrupt");
+  }
+  const dataOffset =
+    entry.localOffset + 30 + localHeader.readUInt16LE(26) + localHeader.readUInt16LE(28);
+  if (dataOffset + entry.compressedSize > size) {
+    throw new ChartPackageError("chart.lp data is truncated");
+  }
+
+  const data = Buffer.alloc(entry.compressedSize);
+  await readExact(reader, data, dataOffset);
+
+  if (entry.method === 0) return data;
+  if (entry.method === 8) {
+    try {
+      return inflateRawSync(data, { maxOutputLength: MAX_CHART_BYTES });
+    } catch {
+      throw new ChartPackageError("chart.lp could not be decompressed");
+    }
+  }
+  throw new ChartPackageError(`unsupported ZIP compression method ${entry.method}`);
 }
 
 function findEndOfCentralDirectory(tail: Buffer): number {
@@ -210,17 +246,18 @@ function chartEntryRank(name: string): number {
 }
 
 async function readExact(
-  handle: Awaited<ReturnType<typeof open>>,
+  reader: ChartDocumentReader,
   buffer: Buffer,
   position: number,
 ): Promise<void> {
   let read = 0;
   while (read < buffer.length) {
-    const { bytesRead } = await handle.read(buffer, read, buffer.length - read, position + read);
-    if (bytesRead === 0) {
+    const chunk = await reader.read(position + read, buffer.length - read);
+    if (chunk.length === 0) {
       throw new ChartPackageError("archive is truncated");
     }
-    read += bytesRead;
+    chunk.copy(buffer, read, 0, Math.min(chunk.length, buffer.length - read));
+    read += Math.min(chunk.length, buffer.length - read);
   }
 }
 

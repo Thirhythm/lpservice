@@ -1,14 +1,15 @@
 import path from "node:path";
-import { normalizeOpenlistPath } from "./paths.js";
+import { normalizeStoragePath } from "./paths.js";
 import { isValidEmail, normalizeEmail } from "./validation.js";
 
-export interface OpenListConfig {
-  baseUrl: string;
-  username?: string;
-  password?: string;
-  token?: string;
+export interface StorageConfig {
+  namespace: string;
+  bucket: string;
+  accessKeyId: string;
+  secretAccessKey: string;
+  endpoint: string;
+  region: string;
   basePath: string;
-  localRoot: string;
   timeoutMs: number;
   publicUrl?: string;
 }
@@ -22,7 +23,6 @@ export interface AccountsConfig {
 
 export interface CloudConfig {
   uploadMaxBytes: number;
-  taskTimeoutMs: number;
 }
 
 export interface MailConfig {
@@ -38,12 +38,13 @@ export interface Config {
   port: number;
   host: string;
   apiKey: string;
-  openlist: OpenListConfig;
+  storage: StorageConfig;
   accounts: AccountsConfig;
   cloud: CloudConfig;
   mail?: MailConfig;
   hashCachePath: string;
   sha256Concurrency: number;
+  metricsDiskRoot: string;
 }
 
 function required(env: NodeJS.ProcessEnv, name: string): string {
@@ -115,34 +116,44 @@ function parseEmailSet(raw: string | undefined, name: string): ReadonlySet<strin
   return emails;
 }
 
+function parseStorageConfig(env: NodeJS.ProcessEnv): StorageConfig {
+  const namespace = required(env, "HF_BUCKET_NAMESPACE");
+  const bucket = required(env, "HF_BUCKET_NAME");
+  if (bucket.includes("/")) {
+    throw new Error("HF_BUCKET_NAME must be the bare bucket name without the namespace");
+  }
+  const accessKeyId = required(env, "HF_S3_ACCESS_KEY_ID");
+  const secretAccessKey = required(env, "HF_S3_SECRET_ACCESS_KEY");
+
+  const endpointRaw = env.HF_S3_ENDPOINT?.trim();
+  const endpoint = httpUrl(
+    endpointRaw || `https://${namespace}.s3.hf.co`,
+    "HF_S3_ENDPOINT",
+  );
+  const publicUrlRaw = env.STORAGE_PUBLIC_URL?.trim();
+
+  return {
+    namespace,
+    bucket,
+    accessKeyId,
+    secretAccessKey,
+    endpoint,
+    region: env.HF_S3_REGION?.trim() || "us-east-1",
+    basePath: normalizeStoragePath(env.HF_BUCKET_PREFIX ?? "/"),
+    timeoutMs: positiveInteger(env.STORAGE_TIMEOUT_MS, 15_000, "STORAGE_TIMEOUT_MS"),
+    publicUrl: publicUrlRaw ? httpUrl(publicUrlRaw, "STORAGE_PUBLIC_URL") : undefined,
+  };
+}
+
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
   const apiKey = required(env, "API_KEY");
   if (apiKey.length < 32) throw new Error("API_KEY must be at least 32 characters");
-
-  const baseUrl = httpUrl(required(env, "OPENLIST_BASE_URL"), "OPENLIST_BASE_URL");
-  const token = env.OPENLIST_TOKEN?.trim() || undefined;
-  const username = env.OPENLIST_USERNAME?.trim() || undefined;
-  const password = env.OPENLIST_PASSWORD || undefined;
-  if (!token && (!username || !password)) {
-    throw new Error("set OPENLIST_TOKEN or both OPENLIST_USERNAME and OPENLIST_PASSWORD");
-  }
-
-  const publicUrlRaw = env.OPENLIST_PUBLIC_URL?.trim();
 
   return {
     port: positiveInteger(env.PORT, 3000, "PORT"),
     host: env.HOST?.trim() || "127.0.0.1",
     apiKey,
-    openlist: {
-      baseUrl,
-      username,
-      password,
-      token,
-      basePath: normalizeOpenlistPath(env.OPENLIST_BASE_PATH ?? "/"),
-      localRoot: path.resolve(env.OPENLIST_LOCAL_ROOT?.trim() || "/home/user000/openlist"),
-      timeoutMs: positiveInteger(env.OPENLIST_TIMEOUT_MS, 15_000, "OPENLIST_TIMEOUT_MS"),
-      publicUrl: publicUrlRaw ? httpUrl(publicUrlRaw, "OPENLIST_PUBLIC_URL") : undefined,
-    },
+    storage: parseStorageConfig(env),
     accounts: {
       dbPath: path.resolve(env.ACCOUNT_DB_PATH?.trim() || "./data/accounts.db"),
       adminEmails: parseEmailSet(env.ADMIN_EMAILS, "ADMIN_EMAILS"),
@@ -155,14 +166,10 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
         2 * 1024 * 1024 * 1024,
         "CLOUD_UPLOAD_MAX_BYTES",
       ),
-      taskTimeoutMs: positiveInteger(
-        env.CLOUD_TASK_TIMEOUT_MS,
-        10 * 60_000,
-        "CLOUD_TASK_TIMEOUT_MS",
-      ),
     },
     mail: parseMailConfig(env),
     hashCachePath: path.resolve(env.HASH_CACHE_PATH?.trim() || "./data/hash-cache.json"),
     sha256Concurrency: positiveInteger(env.SHA256_CONCURRENCY, 2, "SHA256_CONCURRENCY"),
+    metricsDiskRoot: path.resolve(env.METRICS_DISK_ROOT?.trim() || "./data"),
   };
 }

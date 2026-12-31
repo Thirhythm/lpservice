@@ -14,8 +14,8 @@ ExecStart=/usr/bin/node /opt/lpserver/dist/index.js
 Restart=on-failure
 RestartSec=5
 
-# OpenList files must be readable by the service user. The SHA256 cache is
-# written to ./data, so that directory must exist and be writable.
+# The SHA256 cache and SQLite database are written to ./data, so that directory
+# must exist and be writable.
 ProtectSystem=strict
 ProtectHome=read-only
 ReadWritePaths=/opt/lpserver/data

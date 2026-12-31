@@ -1,32 +1,11 @@
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { HashCache, extractSha256, sha256LocalFile } from "../src/hash.js";
+import { HashCache } from "../src/hash.js";
 
 const HELLO_SHA256 = "b94d27b9934d3e08a52e52d7da7dabfac484efe37a5380ee9088f7ace2efcde9";
-
-test("sha256LocalFile hashes file content", async () => {
-  const directory = await mkdtemp(path.join(tmpdir(), "lpserver-hash-"));
-  const file = path.join(directory, "hello.txt");
-  await writeFile(file, "hello world");
-
-  assert.deepEqual(await sha256LocalFile(file), { sha256: HELLO_SHA256, size: 11 });
-});
-
-test("extractSha256 reads hash_info and hashinfo", () => {
-  assert.equal(
-    extractSha256({ hash_info: { sha256: HELLO_SHA256.toUpperCase() } }),
-    HELLO_SHA256,
-  );
-  assert.equal(
-    extractSha256({ hashinfo: JSON.stringify({ sha256: HELLO_SHA256 }) }),
-    HELLO_SHA256,
-  );
-  assert.equal(extractSha256({ hash_info: null, hashinfo: "null" }), undefined);
-  assert.equal(extractSha256({ hash_info: { sha256: "not-a-hash" } }), undefined);
-});
 
 test("HashCache invalidates entries when size or modified time changes", async () => {
   const directory = await mkdtemp(path.join(tmpdir(), "lpserver-cache-"));

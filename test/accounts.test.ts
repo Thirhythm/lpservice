@@ -1,12 +1,13 @@
 process.env.LOG_LEVEL = "silent";
 
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { AccountService } from "../src/accounts.js";
 import { buildApp } from "../src/app.js";
+import { ChartRegistry } from "../src/chart-registry.js";
 import { ChartService } from "../src/charts.js";
 import { CloudService } from "../src/cloud.js";
 import type { Config } from "../src/config.js";
@@ -18,7 +19,7 @@ import { Sha256Service } from "../src/sha256.js";
 import { ALLOWED_EMAIL_DOMAINS } from "../src/validation.js";
 import { VerificationService } from "../src/verification.js";
 import { fakeMail } from "./fake-mail.js";
-import { FakeOpenList } from "./fake-openlist.js";
+import { FakeStorage } from "./fake-storage.js";
 import { installDefaultApiKey } from "./test-api-key.js";
 
 const API_KEY = "test-key-0123456789abcdef0123456789abcdef";
@@ -32,9 +33,7 @@ interface HarnessOptions {
 
 async function createHarness(options: HarnessOptions = {}) {
   const directory = await mkdtemp(path.join(tmpdir(), "lpserver-accounts-"));
-  const localRoot = path.join(directory, "openlist");
   const cachePath = path.join(directory, "data", "hash-cache.json");
-  await mkdir(localRoot, { recursive: true });
 
   const adminEmails = new Set((options.adminEmails ?? []).map((email) => email.toLowerCase()));
   const superAdminEmails = new Set(
@@ -44,10 +43,14 @@ async function createHarness(options: HarnessOptions = {}) {
     port: 3000,
     host: "127.0.0.1",
     apiKey: API_KEY,
-    openlist: {
-      baseUrl: "http://127.0.0.1:5244",
+    storage: {
+      namespace: "tester",
+      bucket: "lpserver",
+      accessKeyId: "HFAK-test",
+      secretAccessKey: "secret",
+      endpoint: "https://tester.s3.hf.co",
+      region: "us-east-1",
       basePath: "/",
-      localRoot,
       timeoutMs: 5000,
     },
     accounts: {
@@ -58,15 +61,16 @@ async function createHarness(options: HarnessOptions = {}) {
     },
     cloud: {
       uploadMaxBytes: 1024 * 1024,
-      taskTimeoutMs: 1000,
     },
     hashCachePath: cachePath,
     sha256Concurrency: 2,
+    metricsDiskRoot: directory,
   };
 
+  const storage = new FakeStorage();
   const cache = new HashCache(cachePath);
   await cache.load();
-  const sha256 = new Sha256Service({ cache, localRoot, basePath: "/", concurrency: 2 });
+  const sha256 = new Sha256Service({ cache, storage, concurrency: 2 });
   const db = openDatabase(config.accounts.dbPath);
   const accounts = new AccountService({
     db,
@@ -84,24 +88,23 @@ async function createHarness(options: HarnessOptions = {}) {
     now: options.now,
   });
   const mails = new MailService({ db, now: options.now });
-  const openlist = new FakeOpenList();
+  const registry = new ChartRegistry({ db });
   const cloud = new CloudService({
-    openlist,
-    basePath: config.openlist.basePath,
+    storage,
+    basePath: config.storage.basePath,
     uploadMaxBytes: config.cloud.uploadMaxBytes,
-    taskTimeoutMs: config.cloud.taskTimeoutMs,
+    chartTracker: registry,
   });
   const charts = new ChartService({
-    openlist,
-    localRoot,
-    basePath: config.openlist.basePath,
+    storage,
+    registry,
+    basePath: config.storage.basePath,
     uploadMaxBytes: config.cloud.uploadMaxBytes,
-    taskTimeoutMs: config.cloud.taskTimeoutMs,
   });
   const serviceState = new ServiceStateStore({ db });
   const app = await buildApp({
     config,
-    openlist,
+    storage,
     sha256,
     accounts,
     verification,

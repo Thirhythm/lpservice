@@ -1,110 +1,30 @@
 process.env.LOG_LEVEL = "silent";
 
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import type { Readable } from "node:stream";
 import test from "node:test";
 import { deflateRawSync } from "node:zlib";
 import { AccountService } from "../src/accounts.js";
 import { buildApp } from "../src/app.js";
+import { ChartRegistry } from "../src/chart-registry.js";
 import { ChartService } from "../src/charts.js";
-import { CloudService } from "../src/cloud.js";
+import { CloudService, FULL_CLOUD_ACCESS } from "../src/cloud.js";
 import type { Config } from "../src/config.js";
 import { openDatabase } from "../src/database.js";
 import { HashCache } from "../src/hash.js";
 import { MailService } from "../src/mails.js";
-import {
-  OpenListError,
-  type OpenListCloudApi,
-  type OpenListDirectoryEntry,
-  type OpenListDirectoryListing,
-  type OpenListFileInfo,
-  type OpenListFileObject,
-  type OpenListSearchResult,
-  type OpenListTaskInfo,
-  type OpenListUploadOptions,
-} from "../src/openlist.js";
-import { resolveLocalPath } from "../src/paths.js";
 import { ServiceStateStore } from "../src/service-state.js";
 import { Sha256Service } from "../src/sha256.js";
 import { ALLOWED_EMAIL_DOMAINS } from "../src/validation.js";
 import { VerificationService } from "../src/verification.js";
 import { fakeMail } from "./fake-mail.js";
+import { FakeStorage } from "./fake-storage.js";
 
 const API_KEY = "test-key-0123456789abcdef0123456789abcdef";
 const PASSWORD = "password123";
 const BASE_PATH = "/data";
-
-class FakeChartOpenList implements OpenListCloudApi {
-  dirs = new Map<string, OpenListFileObject[]>();
-  uploads: Array<{ path: string; body: string; options: OpenListUploadOptions }> = [];
-  removals: Array<{ dir: string; names: string[] }> = [];
-  calls: string[] = [];
-
-  async listFiles(openlistPath: string): Promise<OpenListFileObject[]> {
-    const files = this.dirs.get(openlistPath);
-    if (!files) throw new OpenListError(`not found: ${openlistPath}`, 404);
-    return files;
-  }
-
-  async getSiteUrl(): Promise<string> {
-    return "https://pan.example.com";
-  }
-
-  async listDirectory(openlistPath: string): Promise<OpenListDirectoryListing> {
-    const content = this.dirs.get(openlistPath) ?? [];
-    return { content, total: content.length, write: true };
-  }
-
-  async getInfo(): Promise<OpenListFileInfo> {
-    throw new OpenListError("not implemented", 404);
-  }
-
-  async getDirectories(): Promise<OpenListDirectoryEntry[]> {
-    return [];
-  }
-
-  async search(): Promise<OpenListSearchResult> {
-    return { content: [], total: 0 };
-  }
-
-  async makeDirectory(openlistPath: string): Promise<void> {
-    this.calls.push(`mkdir:${openlistPath}`);
-    this.dirs.set(openlistPath, []);
-  }
-
-  async rename(): Promise<void> {
-    throw new Error("not implemented");
-  }
-
-  async move(): Promise<void> {
-    throw new Error("not implemented");
-  }
-
-  async copy(): Promise<void> {
-    throw new Error("not implemented");
-  }
-
-  async remove(dir: string, names: string[]): Promise<void> {
-    this.removals.push({ dir, names });
-  }
-
-  async upload(
-    openlistPath: string,
-    source: Readable,
-    options: OpenListUploadOptions,
-  ): Promise<void> {
-    const chunks: Buffer[] = [];
-    for await (const chunk of source) chunks.push(Buffer.from(chunk as Buffer));
-    this.uploads.push({ path: openlistPath, body: Buffer.concat(chunks).toString("utf8"), options });
-  }
-
-  async waitForTask(): Promise<OpenListTaskInfo> {
-    throw new Error("not implemented");
-  }
-}
 
 const CRC_TABLE = (() => {
   const table = new Uint32Array(256);
@@ -195,27 +115,30 @@ function chartPackage(creator: string, title: string, store = false): Buffer {
 
 interface Harness {
   app: Awaited<ReturnType<typeof buildApp>>;
-  openlist: FakeChartOpenList;
+  storage: FakeStorage;
+  registry: ChartRegistry;
+  cloud: CloudService;
   accounts: AccountService;
-  localRoot: string;
   userToken: string;
   close(): Promise<void>;
 }
 
 async function createHarness(): Promise<Harness> {
   const directory = await mkdtemp(path.join(tmpdir(), "lpserver-charts-"));
-  const localRoot = path.join(directory, "openlist");
   const cachePath = path.join(directory, "data", "hash-cache.json");
-  await mkdir(localRoot, { recursive: true });
 
   const config: Config = {
     port: 3000,
     host: "127.0.0.1",
     apiKey: API_KEY,
-    openlist: {
-      baseUrl: "http://127.0.0.1:5244",
+    storage: {
+      namespace: "tester",
+      bucket: "lpserver",
+      accessKeyId: "HFAK-test",
+      secretAccessKey: "secret",
+      endpoint: "https://tester.s3.hf.co",
+      region: "us-east-1",
       basePath: BASE_PATH,
-      localRoot,
       timeoutMs: 5000,
     },
     accounts: {
@@ -226,20 +149,16 @@ async function createHarness(): Promise<Harness> {
     },
     cloud: {
       uploadMaxBytes: 1024 * 1024,
-      taskTimeoutMs: 1000,
     },
     hashCachePath: cachePath,
     sha256Concurrency: 1,
+    metricsDiskRoot: directory,
   };
 
+  const storage = new FakeStorage("https://pan.example.com");
   const cache = new HashCache(cachePath);
   await cache.load();
-  const sha256 = new Sha256Service({
-    cache,
-    localRoot,
-    basePath: BASE_PATH,
-    concurrency: 1,
-  });
+  const sha256 = new Sha256Service({ cache, storage, concurrency: 1 });
   const db = openDatabase(config.accounts.dbPath);
   const accounts = new AccountService({
     db,
@@ -255,24 +174,23 @@ async function createHarness(): Promise<Harness> {
     allowedDomains: new Set([...ALLOWED_EMAIL_DOMAINS, "example.com"]),
   });
   const mails = new MailService({ db });
-  const openlist = new FakeChartOpenList();
+  const registry = new ChartRegistry({ db });
   const cloud = new CloudService({
-    openlist,
+    storage,
     basePath: BASE_PATH,
     uploadMaxBytes: config.cloud.uploadMaxBytes,
-    taskTimeoutMs: config.cloud.taskTimeoutMs,
+    chartTracker: registry,
   });
   const charts = new ChartService({
-    openlist,
-    localRoot,
+    storage,
+    registry,
     basePath: BASE_PATH,
     uploadMaxBytes: config.cloud.uploadMaxBytes,
-    taskTimeoutMs: config.cloud.taskTimeoutMs,
   });
   const serviceState = new ServiceStateStore({ db });
   const app = await buildApp({
     config,
-    openlist,
+    storage,
     sha256,
     accounts,
     verification,
@@ -286,9 +204,10 @@ async function createHarness(): Promise<Harness> {
 
   return {
     app,
-    openlist,
+    storage,
+    registry,
+    cloud,
     accounts,
-    localRoot,
     userToken: user.token,
     async close() {
       await app.close();
@@ -319,51 +238,50 @@ async function register(
   return response.json() as { token: string; user: { id: string } };
 }
 
-async function placeChart(
-  harness: Harness,
-  openlistPath: string,
-  content: Buffer,
-  file: Partial<OpenListFileObject> = {},
-): Promise<void> {
-  const target = resolveLocalPath(harness.localRoot, BASE_PATH, openlistPath);
-  await mkdir(path.dirname(target), { recursive: true });
-  await writeFile(target, content);
-
-  const directory = openlistPath.slice(0, openlistPath.lastIndexOf("/"));
-  const name = openlistPath.slice(openlistPath.lastIndexOf("/") + 1);
-  const files = harness.openlist.dirs.get(directory) ?? [];
-  harness.openlist.dirs.set(directory, [
-    ...files,
-    { name, size: content.length, is_dir: false, ...file },
-  ]);
-}
-
 function auth(token: string) {
   return { authorization: `Bearer ${token}` };
 }
 
-test("lists only charts whose Creator matches the signed-in user", async (t) => {
+test("lists only charts recorded for the signed-in user", async (t) => {
   const harness = await createHarness();
   t.after(() => harness.close());
 
-  await placeChart(harness, "/data/SongPackages/Pending/a.lpz", chartPackage("alice", "Song A", true), {
-    modified: "2026-03-01T00:00:00Z",
+  harness.registry.add({
+    path: "/SongPackages/Pending/a.lpz",
+    name: "a.lpz",
+    title: "Song A",
+    creator: "alice",
+    size: 10,
+    modified: "2026-03-01T00:00:00.000Z",
+    status: "pending",
   });
-  await placeChart(harness, "/data/SongPackages/Pending/other.lpz", chartPackage("bob", "Other"), {
-    modified: "2026-03-02T00:00:00Z",
+  harness.registry.add({
+    path: "/SongPackages/Pending/other.lpz",
+    name: "other.lpz",
+    title: "Other",
+    creator: "bob",
+    size: 10,
+    modified: "2026-03-02T00:00:00.000Z",
+    status: "pending",
   });
-  await placeChart(harness, "/data/SongPackages/Pending/broken.lpz", Buffer.from("not a zip"), {
-    modified: "2026-03-03T00:00:00Z",
+  harness.registry.add({
+    path: "/SongPackages/Sympathy/b.lpz",
+    name: "b.lpz",
+    title: "Song B",
+    creator: " ALICE ",
+    size: 10,
+    modified: "2026-02-01T00:00:00.000Z",
+    status: "published",
   });
-  await placeChart(harness, "/data/SongPackages/Sympathy/b.lpz", chartPackage(" ALICE ", "Song B"), {
-    modified: "2026-02-01T00:00:00Z",
+  harness.registry.add({
+    path: "/SongPackages/Album/2026/c.lpz",
+    name: "c.lpz",
+    title: "Song C",
+    creator: "alice",
+    size: 10,
+    modified: "2026-04-01T00:00:00.000Z",
+    status: "published",
   });
-  await placeChart(harness, "/data/SongPackages/Album/2026/c.lpz", chartPackage("alice", "Song C"), {
-    modified: "2026-04-01T00:00:00Z",
-  });
-  harness.openlist.dirs.set("/data/SongPackages/Album", [
-    { name: "2026", size: 0, is_dir: true },
-  ]);
 
   const response = await harness.app.inject({
     method: "GET",
@@ -380,7 +298,7 @@ test("lists only charts whose Creator matches the signed-in user", async (t) => 
     charts: Array<{ title: string; name: string; path: string; status: string; url: string }>;
     skipped: number;
   };
-  assert.equal(payload.skipped, 1);
+  assert.equal(payload.skipped, 0);
   assert.deepEqual(
     payload.charts.map((chart) => [chart.title, chart.status]),
     [
@@ -398,12 +316,16 @@ test("lists only charts whose Creator matches the signed-in user", async (t) => 
     ],
   );
   assert.ok(payload.charts.every((chart) => chart.url.startsWith("https://api.example.com/d/")));
+  assert.equal(harness.storage.lastPath, "", "listMine must not scan object storage");
 });
 
 test("upload validates chart.lp, Creator, and renames name conflicts", async (t) => {
   const harness = await createHarness();
   t.after(() => harness.close());
-  await placeChart(harness, "/data/SongPackages/Pending/a.lpz", chartPackage("alice", "Song A"));
+  harness.storage.put(
+    "/data/SongPackages/Pending/a.lpz",
+    chartPackage("alice", "Song A"),
+  );
 
   const upload = async (name: string, body: Buffer) =>
     harness.app.inject({
@@ -422,13 +344,20 @@ test("upload validates chart.lp, Creator, and renames name conflicts", async (t)
     title: "Song A",
     renamed: true,
   });
-  assert.equal(harness.openlist.uploads.length, 1);
-  assert.equal(harness.openlist.uploads[0]?.path, "/data/SongPackages/Pending/a (1).lpz");
+  assert.equal(harness.storage.uploads.length, 1);
+  assert.equal(harness.storage.uploads[0]?.path, "/data/SongPackages/Pending/a (1).lpz");
+
+  const recorded = harness.registry.findByPath("/SongPackages/Pending/a (1).lpz");
+  assert.ok(recorded);
+  assert.equal(recorded.title, "Song A");
+  assert.equal(recorded.creator, "alice");
+  assert.equal(recorded.status, "pending");
+  assert.equal(recorded.size, chartPackage("alice", "Song A").length);
 
   const mismatch = await upload("b.lpz", chartPackage("bob", "Song B"));
   assert.equal(mismatch.statusCode, 403);
   assert.equal((mismatch.json() as { error: string }).error, "creator_mismatch");
-  assert.equal(harness.openlist.uploads.length, 1);
+  assert.equal(harness.storage.uploads.length, 1);
 
   const invalid = await upload("c.lpz", Buffer.from("not a zip"));
   assert.equal(invalid.statusCode, 400);
@@ -439,7 +368,7 @@ test("upload validates chart.lp, Creator, and renames name conflicts", async (t)
   assert.equal((wrongExtension.json() as { error: string }).error, "invalid_name");
 });
 
-test("upload creates Pending when the directory is missing", async (t) => {
+test("upload works when Pending has no objects and records the chart without traversal", async (t) => {
   const harness = await createHarness();
   t.after(() => harness.close());
 
@@ -457,15 +386,52 @@ test("upload creates Pending when the directory is missing", async (t) => {
     title: "Fresh",
     renamed: false,
   });
-  assert.ok(harness.openlist.calls.includes("mkdir:/data/SongPackages/Pending"));
+  assert.ok(!harness.storage.calls.some((call) => call.name === "makeDirectory"));
+
+  harness.storage.lastPath = "";
+  const mine = await harness.app.inject({
+    method: "GET",
+    url: "/api/charts/mine",
+    headers: auth(harness.userToken),
+  });
+  assert.equal(mine.statusCode, 200, mine.body);
+  const payload = mine.json() as { charts: Array<{ path: string; title: string }> };
+  assert.deepEqual(payload.charts.map((chart) => [chart.path, chart.title]), [
+    ["/SongPackages/Pending/fresh.lpz", "Fresh"],
+  ]);
+  assert.equal(harness.storage.lastPath, "");
 });
 
 test("remove deletes only charts owned by the signed-in user", async (t) => {
   const harness = await createHarness();
   t.after(() => harness.close());
 
-  await placeChart(harness, "/data/SongPackages/Pending/mine.lpz", chartPackage("alice", "Mine"));
-  await placeChart(harness, "/data/SongPackages/Sympathy/theirs.lpz", chartPackage("bob", "Theirs"));
+  harness.storage.put(
+    "/data/SongPackages/Pending/mine.lpz",
+    chartPackage("alice", "Mine"),
+  );
+  harness.registry.add({
+    path: "/SongPackages/Pending/mine.lpz",
+    name: "mine.lpz",
+    title: "Mine",
+    creator: "alice",
+    size: 10,
+    modified: "2026-03-01T00:00:00.000Z",
+    status: "pending",
+  });
+  harness.storage.put(
+    "/data/SongPackages/Sympathy/theirs.lpz",
+    chartPackage("bob", "Theirs"),
+  );
+  harness.registry.add({
+    path: "/SongPackages/Sympathy/theirs.lpz",
+    name: "theirs.lpz",
+    title: "Theirs",
+    creator: "bob",
+    size: 10,
+    modified: "2026-03-01T00:00:00.000Z",
+    status: "published",
+  });
 
   const removed = await harness.app.inject({
     method: "POST",
@@ -474,9 +440,11 @@ test("remove deletes only charts owned by the signed-in user", async (t) => {
     payload: { path: "/SongPackages/Pending/mine.lpz" },
   });
   assert.equal(removed.statusCode, 200, removed.body);
-  assert.deepEqual(harness.openlist.removals, [
+  assert.deepEqual(harness.storage.removals, [
     { dir: "/data/SongPackages/Pending", names: ["mine.lpz"] },
   ]);
+  assert.equal(harness.registry.findByPath("/SongPackages/Pending/mine.lpz"), undefined);
+  assert.equal(harness.storage.get("/data/SongPackages/Pending/mine.lpz"), undefined);
 
   const forbidden = await harness.app.inject({
     method: "POST",
@@ -512,6 +480,77 @@ test("remove deletes only charts owned by the signed-in user", async (t) => {
   assert.equal(missing.statusCode, 404);
 });
 
+test("remove falls back to chart.lp for legacy files without a record", async (t) => {
+  const harness = await createHarness();
+  t.after(() => harness.close());
+
+  harness.storage.put(
+    "/data/SongPackages/Pending/legacy.lpz",
+    chartPackage("alice", "Legacy"),
+  );
+  const removed = await harness.app.inject({
+    method: "POST",
+    url: "/api/charts/remove",
+    headers: auth(harness.userToken),
+    payload: { path: "/SongPackages/Pending/legacy.lpz" },
+  });
+  assert.equal(removed.statusCode, 200, removed.body);
+
+  harness.storage.put(
+    "/data/SongPackages/Pending/legacy-bob.lpz",
+    chartPackage("bob", "Legacy Bob"),
+  );
+  const forbidden = await harness.app.inject({
+    method: "POST",
+    url: "/api/charts/remove",
+    headers: auth(harness.userToken),
+    payload: { path: "/SongPackages/Pending/legacy-bob.lpz" },
+  });
+  assert.equal(forbidden.statusCode, 403);
+});
+
+test("cloud moves, copies and removals keep chart records in sync", async (t) => {
+  const harness = await createHarness();
+  t.after(() => harness.close());
+
+  harness.storage.put(
+    "/data/SongPackages/Pending/a.lpz",
+    chartPackage("alice", "Song A"),
+  );
+  harness.registry.add({
+    path: "/SongPackages/Pending/a.lpz",
+    name: "a.lpz",
+    title: "Song A",
+    creator: "alice",
+    size: 10,
+    modified: "2026-03-01T00:00:00.000Z",
+    status: "pending",
+  });
+
+  await harness.cloud.move(
+    { srcDir: "/SongPackages/Pending", dstDir: "/SongPackages/Sympathy", names: ["a.lpz"] },
+    FULL_CLOUD_ACCESS,
+  );
+  const moved = harness.registry.findByPath("/SongPackages/Sympathy/a.lpz");
+  assert.ok(moved);
+  assert.equal(moved.status, "published");
+  assert.equal(harness.registry.findByPath("/SongPackages/Pending/a.lpz"), undefined);
+
+  await harness.cloud.copy(
+    { srcDir: "/SongPackages/Sympathy", dstDir: "/SongPackages/Album", names: ["a.lpz"] },
+    FULL_CLOUD_ACCESS,
+  );
+  const copied = harness.registry.findByPath("/SongPackages/Album/a.lpz");
+  assert.ok(copied);
+  assert.equal(copied.title, "Song A");
+
+  await harness.cloud.remove(
+    { dir: "/SongPackages/Album", names: ["a.lpz"] },
+    FULL_CLOUD_ACCESS,
+  );
+  assert.equal(harness.registry.findByPath("/SongPackages/Album/a.lpz"), undefined);
+});
+
 test("reviewers can upload their own charts", async (t) => {
   const harness = await createHarness();
   t.after(() => harness.close());
@@ -526,7 +565,7 @@ test("reviewers can upload their own charts", async (t) => {
     payload: chartPackage("rev", "Reviewer Chart"),
   });
   assert.equal(response.statusCode, 200, response.body);
-  assert.equal(harness.openlist.uploads[0]?.path, "/data/SongPackages/Pending/rev.lpz");
+  assert.equal(harness.storage.uploads[0]?.path, "/data/SongPackages/Pending/rev.lpz");
 });
 
 test("chart endpoints require a signed-in account", async (t) => {

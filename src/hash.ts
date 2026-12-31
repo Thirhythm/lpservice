@@ -1,8 +1,5 @@
-import { createHash } from "node:crypto";
-import { createReadStream } from "node:fs";
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import path from "node:path";
-import type { OpenListFileObject } from "./openlist.js";
 
 export interface HashCacheEntry {
   size: number;
@@ -96,47 +93,4 @@ function isCacheEntry(value: unknown): value is HashCacheEntry {
     typeof candidate.sha256 === "string" &&
     /^[a-f0-9]{64}$/i.test(candidate.sha256)
   );
-}
-
-export function extractSha256(
-  file: Pick<OpenListFileObject, "hash_info" | "hashinfo">,
-): string | undefined {
-  const direct = findSha256(file.hash_info);
-  if (direct) return direct;
-
-  const raw = file.hashinfo;
-  if (typeof raw === "string" && raw.trim() !== "" && raw !== "null") {
-    try {
-      return findSha256(JSON.parse(raw) as unknown);
-    } catch {
-      return undefined;
-    }
-  }
-  return undefined;
-}
-
-function findSha256(value: unknown): string | undefined {
-  if (!value || typeof value !== "object") return undefined;
-  for (const [key, candidate] of Object.entries(value as Record<string, unknown>)) {
-    if (
-      key.toLowerCase() === "sha256" &&
-      typeof candidate === "string" &&
-      /^[a-f0-9]{64}$/i.test(candidate)
-    ) {
-      return candidate.toLowerCase();
-    }
-  }
-  return undefined;
-}
-
-export async function sha256LocalFile(filePath: string): Promise<{ sha256: string; size: number }> {
-  const hash = createHash("sha256");
-  let size = 0;
-  const stream = createReadStream(filePath);
-  for await (const chunk of stream) {
-    const buffer = chunk as Buffer;
-    hash.update(buffer);
-    size += buffer.length;
-  }
-  return { sha256: hash.digest("hex"), size };
 }

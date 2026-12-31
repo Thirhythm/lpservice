@@ -8,27 +8,30 @@ import test from "node:test";
 import type { FastifyInstance } from "fastify";
 import { AccountService } from "../src/accounts.js";
 import { buildApp } from "../src/app.js";
+import { ChartRegistry } from "../src/chart-registry.js";
 import { ChartService } from "../src/charts.js";
 import { CloudError, CloudService } from "../src/cloud.js";
 import type { Config } from "../src/config.js";
 import { openDatabase } from "../src/database.js";
 import { HashCache } from "../src/hash.js";
 import { MailService } from "../src/mails.js";
-import {
-  OpenListError,
-  type OpenListCloudApi,
-  type OpenListDirectoryEntry,
-  type OpenListDirectoryListing,
-  type OpenListFileInfo,
-  type OpenListFileObject,
-  type OpenListSearchEntry,
-  type OpenListSearchResult,
-  type OpenListTaskInfo,
-  type OpenListTransferOptions,
-  type OpenListUploadOptions,
-} from "../src/openlist.js";
 import { ServiceStateStore } from "../src/service-state.js";
 import { Sha256Service } from "../src/sha256.js";
+import {
+  StorageError,
+  type StorageBackend,
+  type StorageDirectoryEntry,
+  type StorageDirectoryListing,
+  type StorageDownload,
+  type StorageFileInfo,
+  type StorageFileObject,
+  type StorageListOptions,
+  type StorageSearchEntry,
+  type StorageSearchOptions,
+  type StorageSearchResult,
+  type StorageTransferOptions,
+  type StorageUploadOptions,
+} from "../src/storage.js";
 import { ALLOWED_EMAIL_DOMAINS } from "../src/validation.js";
 import { VerificationService } from "../src/verification.js";
 import { fakeMail } from "./fake-mail.js";
@@ -38,18 +41,18 @@ const PASSWORD = "password123";
 const API_KEY = "test-key-0123456789abcdef0123456789abcdef";
 const BASE_PATH = "/data";
 
-class FakeCloudOpenList implements OpenListCloudApi {
-  files: OpenListFileObject[] = [];
-  info: OpenListFileInfo | null = null;
-  dirItems: OpenListDirectoryEntry[] = [];
-  searchItems: OpenListSearchEntry[] = [];
-  lastList: { path: string; options?: unknown } | null = null;
-  lastSearch: { parent: string; keywords: string; options?: unknown } | null = null;
+class FakeCloudStorage implements StorageBackend {
+  files: StorageFileObject[] = [];
+  info: StorageFileInfo | null = null;
+  dirItems: StorageDirectoryEntry[] = [];
+  searchItems: StorageSearchEntry[] = [];
+  lastList: { path: string; options?: StorageListOptions } | null = null;
+  lastSearch: { parent: string; keywords: string; options?: StorageSearchOptions } | null = null;
   calls: Array<{ name: string; args: unknown[] }> = [];
-  uploads: Array<{ path: string; body: string; options: OpenListUploadOptions }> = [];
+  uploads: Array<{ path: string; body: string; options: StorageUploadOptions }> = [];
   error: Error | null = null;
 
-  async listFiles(): Promise<OpenListFileObject[]> {
+  async listFiles(): Promise<StorageFileObject[]> {
     return this.files;
   }
 
@@ -58,52 +61,52 @@ class FakeCloudOpenList implements OpenListCloudApi {
   }
 
   async listDirectory(
-    openlistPath: string,
-    options?: unknown,
-  ): Promise<OpenListDirectoryListing> {
+    storagePath: string,
+    options?: StorageListOptions,
+  ): Promise<StorageDirectoryListing> {
     this.throwIfConfigured();
-    this.lastList = { path: openlistPath, options };
-    return { content: this.files, total: this.files.length, write: true, provider: "Local" };
+    this.lastList = { path: storagePath, options };
+    return { content: this.files, total: this.files.length, write: true, provider: "huggingface" };
   }
 
-  async getInfo(openlistPath: string): Promise<OpenListFileInfo> {
+  async getInfo(storagePath: string): Promise<StorageFileInfo> {
     this.throwIfConfigured();
-    this.calls.push({ name: "getInfo", args: [openlistPath] });
-    if (!this.info) throw new OpenListError("OpenList rejected /api/fs/get: not found", 404);
+    this.calls.push({ name: "getInfo", args: [storagePath] });
+    if (!this.info) throw new StorageError("storage path not found", 404);
     return this.info;
   }
 
-  async getDirectories(openlistPath: string): Promise<OpenListDirectoryEntry[]> {
+  async getDirectories(storagePath: string): Promise<StorageDirectoryEntry[]> {
     this.throwIfConfigured();
-    this.calls.push({ name: "getDirectories", args: [openlistPath] });
+    this.calls.push({ name: "getDirectories", args: [storagePath] });
     return this.dirItems;
   }
 
   async search(
     parentPath: string,
     keywords: string,
-    options?: unknown,
-  ): Promise<OpenListSearchResult> {
+    options?: StorageSearchOptions,
+  ): Promise<StorageSearchResult> {
     this.throwIfConfigured();
     this.lastSearch = { parent: parentPath, keywords, options };
     return { content: this.searchItems, total: this.searchItems.length };
   }
 
-  async makeDirectory(openlistPath: string): Promise<void> {
+  async makeDirectory(storagePath: string): Promise<void> {
     this.throwIfConfigured();
-    this.calls.push({ name: "makeDirectory", args: [openlistPath] });
+    this.calls.push({ name: "makeDirectory", args: [storagePath] });
   }
 
-  async rename(openlistPath: string, name: string, overwrite = false): Promise<void> {
+  async rename(storagePath: string, name: string, overwrite = false): Promise<void> {
     this.throwIfConfigured();
-    this.calls.push({ name: "rename", args: [openlistPath, name, overwrite] });
+    this.calls.push({ name: "rename", args: [storagePath, name, overwrite] });
   }
 
   async move(
     srcDir: string,
     dstDir: string,
     names: string[],
-    options?: OpenListTransferOptions,
+    options?: StorageTransferOptions,
   ): Promise<void> {
     this.throwIfConfigured();
     this.calls.push({ name: "move", args: [srcDir, dstDir, names, options] });
@@ -113,7 +116,7 @@ class FakeCloudOpenList implements OpenListCloudApi {
     srcDir: string,
     dstDir: string,
     names: string[],
-    options?: OpenListTransferOptions,
+    options?: StorageTransferOptions,
   ): Promise<void> {
     this.throwIfConfigured();
     this.calls.push({ name: "copy", args: [srcDir, dstDir, names, options] });
@@ -125,17 +128,21 @@ class FakeCloudOpenList implements OpenListCloudApi {
   }
 
   async upload(
-    openlistPath: string,
+    storagePath: string,
     source: Readable,
-    options: OpenListUploadOptions,
+    options: StorageUploadOptions,
   ): Promise<void> {
     this.throwIfConfigured();
     const chunks: Buffer[] = [];
     for await (const chunk of source) chunks.push(Buffer.from(chunk as Buffer));
-    this.uploads.push({ path: openlistPath, body: Buffer.concat(chunks).toString("utf8"), options });
+    this.uploads.push({ path: storagePath, body: Buffer.concat(chunks).toString("utf8"), options });
   }
 
-  async waitForTask(): Promise<OpenListTaskInfo> {
+  async readRange(): Promise<Buffer> {
+    throw new Error("not implemented");
+  }
+
+  async download(): Promise<StorageDownload> {
     throw new Error("not implemented");
   }
 
@@ -157,10 +164,14 @@ async function createHarness(options: HarnessOptions = {}) {
     port: 3000,
     host: "127.0.0.1",
     apiKey: API_KEY,
-    openlist: {
-      baseUrl: "http://127.0.0.1:5244",
+    storage: {
+      namespace: "tester",
+      bucket: "lpserver",
+      accessKeyId: "HFAK-test",
+      secretAccessKey: "secret",
+      endpoint: "https://tester.s3.hf.co",
+      region: "us-east-1",
       basePath: BASE_PATH,
-      localRoot: tmpdir(),
       timeoutMs: 5000,
     },
     accounts: {
@@ -171,21 +182,16 @@ async function createHarness(options: HarnessOptions = {}) {
     },
     cloud: {
       uploadMaxBytes: options.uploadMaxBytes ?? 1024,
-      taskTimeoutMs: 1000,
     },
     hashCachePath: cachePath,
     sha256Concurrency: 1,
+    metricsDiskRoot: tmpdir(),
   };
 
-  const openlist = new FakeCloudOpenList();
+  const storage = new FakeCloudStorage();
   const cache = new HashCache(cachePath);
   await cache.load();
-  const sha256 = new Sha256Service({
-    cache,
-    localRoot: config.openlist.localRoot,
-    basePath: BASE_PATH,
-    concurrency: 1,
-  });
+  const sha256 = new Sha256Service({ cache, storage, concurrency: 1 });
   const accounts = new AccountService({
     db,
     adminEmails: config.accounts.adminEmails,
@@ -200,23 +206,23 @@ async function createHarness(options: HarnessOptions = {}) {
     allowedDomains: new Set([...ALLOWED_EMAIL_DOMAINS, "example.com"]),
   });
   const mails = new MailService({ db });
+  const registry = new ChartRegistry({ db });
   const cloud = new CloudService({
-    openlist,
+    storage,
     basePath: BASE_PATH,
     uploadMaxBytes: config.cloud.uploadMaxBytes,
-    taskTimeoutMs: config.cloud.taskTimeoutMs,
+    chartTracker: registry,
   });
   const charts = new ChartService({
-    openlist,
-    localRoot: config.openlist.localRoot,
+    storage,
+    registry,
     basePath: BASE_PATH,
     uploadMaxBytes: config.cloud.uploadMaxBytes,
-    taskTimeoutMs: config.cloud.taskTimeoutMs,
   });
   const serviceState = new ServiceStateStore({ db });
   const app = await buildApp({
     config,
-    openlist,
+    storage,
     sha256,
     accounts,
     verification,
@@ -242,7 +248,7 @@ async function createHarness(options: HarnessOptions = {}) {
   return {
     app,
     rawInject,
-    openlist,
+    storage,
     cloud,
     serviceState,
     admin,
@@ -322,16 +328,15 @@ test("cloud endpoints require an administrator account", async (t) => {
   assert.equal(admin.statusCode, 200, admin.body);
 });
 
-test("list and info map OpenList paths onto the cloud root", async (t) => {
+test("list and info map storage paths onto the cloud root", async (t) => {
   const harness = await createHarness();
   t.after(() => harness.close());
-  harness.openlist.files = [
+  harness.storage.files = [
     {
       name: "a.zip",
       size: 3,
       is_dir: false,
       modified: "2026-01-01T00:00:00Z",
-      sign: "sig+/=",
     },
     { name: "sub", size: 0, is_dir: true },
   ];
@@ -346,7 +351,7 @@ test("list and info map OpenList paths onto the cloud root", async (t) => {
     },
   });
   assert.equal(listed.statusCode, 200, listed.body);
-  assert.deepEqual(harness.openlist.lastList, {
+  assert.deepEqual(harness.storage.lastList, {
     path: "/data/music",
     options: { page: 2, perPage: 10, refresh: true },
   });
@@ -361,21 +366,20 @@ test("list and info map OpenList paths onto the cloud root", async (t) => {
   assert.equal(body.path, "/music");
   assert.equal(body.total, 2);
   assert.equal(body.write, true);
-  assert.equal(body.provider, "Local");
+  assert.equal(body.provider, "huggingface");
   assert.equal(body.files[0]?.path, "/music/a.zip");
   assert.equal(
     body.files[0]?.url,
-    "https://api.example.com/d/data/music/a.zip?sign=sig%2B%2F%3D",
+    "https://api.example.com/d/data/music/a.zip",
   );
   assert.equal(body.files[1]?.path, "/music/sub");
   assert.equal(body.files[1]?.url, null);
 
-  harness.openlist.info = {
+  harness.storage.info = {
     name: "a.zip",
     size: 3,
     is_dir: false,
     modified: "2026-01-01T00:00:00Z",
-    sign: "sig",
   };
   const info = await harness.app.inject({
     method: "GET",
@@ -384,7 +388,7 @@ test("list and info map OpenList paths onto the cloud root", async (t) => {
   });
   assert.equal(info.statusCode, 200, info.body);
   assert.equal((info.json() as { file: { path: string } }).file.path, "/music/a.zip");
-  assert.deepEqual(harness.openlist.calls.at(-1), {
+  assert.deepEqual(harness.storage.calls.at(-1), {
     name: "getInfo",
     args: ["/data/music/a.zip"],
   });
@@ -393,12 +397,12 @@ test("list and info map OpenList paths onto the cloud root", async (t) => {
 test("directory tree and search results are rebased and filtered", async (t) => {
   const harness = await createHarness();
   t.after(() => harness.close());
-  harness.openlist.dirItems = [
+  harness.storage.dirItems = [
     { name: "sub", parent: "/data/music", modified: "2026-01-01T00:00:00Z" },
     { name: "nested", parent: "/data/music/sub" },
     { name: "outside", parent: "/other" },
   ];
-  harness.openlist.searchItems = [
+  harness.storage.searchItems = [
     { parent: "/data/music", name: "a.zip", is_dir: false, size: 3, type: 0 },
     { parent: "/elsewhere", name: "hidden.zip", is_dir: false, size: 1 },
   ];
@@ -423,7 +427,7 @@ test("directory tree and search results are rebased and filtered", async (t) => 
     headers: auth(harness.admin.token),
   });
   assert.equal(search.statusCode, 200, search.body);
-  assert.deepEqual(harness.openlist.lastSearch, {
+  assert.deepEqual(harness.storage.lastSearch, {
     parent: "/data/music",
     keywords: "zip",
     options: { scope: 1, page: 1, perPage: 30 },
@@ -449,7 +453,7 @@ test("mutations validate names and forward cloud-relative paths", async (t) => {
   });
   assert.equal(mkdir.statusCode, 200, mkdir.body);
   assert.deepEqual(mkdir.json(), { ok: true, path: "/music/new" });
-  assert.deepEqual(harness.openlist.calls.at(-1), {
+  assert.deepEqual(harness.storage.calls.at(-1), {
     name: "makeDirectory",
     args: ["/data/music/new"],
   });
@@ -462,7 +466,7 @@ test("mutations validate names and forward cloud-relative paths", async (t) => {
   });
   assert.equal(rename.statusCode, 200, rename.body);
   assert.deepEqual(rename.json(), { ok: true, path: "/music/b.zip" });
-  assert.deepEqual(harness.openlist.calls.at(-1), {
+  assert.deepEqual(harness.storage.calls.at(-1), {
     name: "rename",
     args: ["/data/music/a.zip", "b.zip", true],
   });
@@ -475,13 +479,13 @@ test("mutations validate names and forward cloud-relative paths", async (t) => {
   });
   assert.equal(move.statusCode, 200, move.body);
   assert.deepEqual(move.json(), { ok: true, count: 1 });
-  assert.deepEqual(harness.openlist.calls.at(-1), {
+  assert.deepEqual(harness.storage.calls.at(-1), {
     name: "move",
     args: [
       "/data/music",
       "/data/archive",
       ["a.zip"],
-      { overwrite: false, skipExisting: false, merge: false, taskTimeoutMs: 1000 },
+      { overwrite: false, skipExisting: false, merge: false },
     ],
   });
 
@@ -492,13 +496,13 @@ test("mutations validate names and forward cloud-relative paths", async (t) => {
     payload: { srcDir: "/music", dstDir: "/archive", names: ["sub"], merge: true },
   });
   assert.equal(copy.statusCode, 200, copy.body);
-  assert.deepEqual(harness.openlist.calls.at(-1), {
+  assert.deepEqual(harness.storage.calls.at(-1), {
     name: "copy",
     args: [
       "/data/music",
       "/data/archive",
       ["sub"],
-      { overwrite: false, skipExisting: false, merge: true, taskTimeoutMs: 1000 },
+      { overwrite: false, skipExisting: false, merge: true },
     ],
   });
 
@@ -509,7 +513,7 @@ test("mutations validate names and forward cloud-relative paths", async (t) => {
     payload: { dir: "/music", names: ["a.zip"] },
   });
   assert.equal(remove.statusCode, 200, remove.body);
-  assert.deepEqual(harness.openlist.calls.at(-1), {
+  assert.deepEqual(harness.storage.calls.at(-1), {
     name: "remove",
     args: ["/data/music", ["a.zip"]],
   });
@@ -577,7 +581,7 @@ test("cloud mutations reject traversal, root rename and self moves", async (t) =
   assert.equal(conflictingFlags.statusCode, 400);
 });
 
-test("upload streams raw bodies to OpenList", async (t) => {
+test("upload streams raw bodies to storage", async (t) => {
   const harness = await createHarness();
   t.after(() => harness.close());
   const headers = auth(harness.admin.token);
@@ -591,7 +595,7 @@ test("upload streams raw bodies to OpenList", async (t) => {
   assert.equal(uploaded.statusCode, 200, uploaded.body);
   assert.deepEqual(uploaded.json(), { ok: true, path: "/incoming/a.bin", size: 5 });
 
-  const upload = harness.openlist.uploads[0];
+  const upload = harness.storage.uploads[0];
   assert.ok(upload);
   assert.equal(upload.path, "/data/incoming/a.bin");
   assert.equal(upload.body, "hello");
@@ -605,7 +609,7 @@ test("upload streams raw bodies to OpenList", async (t) => {
     payload: Buffer.from("bye"),
   });
   assert.equal(overwritten.statusCode, 200, overwritten.body);
-  assert.equal(harness.openlist.uploads[1]?.options.overwrite, true);
+  assert.equal(harness.storage.uploads[1]?.options.overwrite, true);
 
   const rootUpload = await harness.app.inject({
     method: "PUT",
@@ -641,12 +645,11 @@ test("upload enforces the configured size limit", async (t) => {
   assert.equal((response.json() as { error: string }).error, "upload_too_large");
 });
 
-test("service rejects bodies that exceed the limit despite Content-Length", async (t) => {
+test("service rejects bodies that exceed the limit despite Content-Length", async () => {
   const service = new CloudService({
-    openlist: new FakeCloudOpenList(),
+    storage: new FakeCloudStorage(),
     basePath: "/",
     uploadMaxBytes: 4,
-    taskTimeoutMs: 100,
   });
   await assert.rejects(
     () =>
@@ -683,7 +686,7 @@ test("reviewers may only browse and modify files inside /SongPackages", async (t
     headers,
   });
   assert.equal(insideList.statusCode, 200, insideList.body);
-  assert.equal(harness.openlist.lastList?.path, "/data/SongPackages");
+  assert.equal(harness.storage.lastList?.path, "/data/SongPackages");
 
   const outsideInfo = await harness.app.inject({
     method: "GET",
@@ -706,7 +709,7 @@ test("reviewers may only browse and modify files inside /SongPackages", async (t
   });
   assert.equal(outsideSearch.statusCode, 403);
 
-  harness.openlist.searchItems = [
+  harness.storage.searchItems = [
     { parent: "/data/SongPackages", name: "inside.zip", is_dir: false, size: 3 },
     { parent: "/data/other", name: "outside.zip", is_dir: false, size: 3 },
   ];
@@ -736,7 +739,7 @@ test("reviewers may only browse and modify files inside /SongPackages", async (t
   });
   assert.equal(upload.statusCode, 403);
 
-  harness.openlist.info = { name: "sub", size: 0, is_dir: true };
+  harness.storage.info = { name: "sub", size: 0, is_dir: true };
   const renameDirectory = await harness.app.inject({
     method: "POST",
     url: "/api/admin/cloud/rename",
@@ -745,7 +748,7 @@ test("reviewers may only browse and modify files inside /SongPackages", async (t
   });
   assert.equal(renameDirectory.statusCode, 403);
 
-  harness.openlist.info = { name: "a.zip", size: 3, is_dir: false };
+  harness.storage.info = { name: "a.zip", size: 3, is_dir: false };
   const renameFile = await harness.app.inject({
     method: "POST",
     url: "/api/admin/cloud/rename",
@@ -753,7 +756,7 @@ test("reviewers may only browse and modify files inside /SongPackages", async (t
     payload: { path: "/SongPackages/a.zip", name: "b.zip" },
   });
   assert.equal(renameFile.statusCode, 200, renameFile.body);
-  assert.deepEqual(harness.openlist.calls.at(-1), {
+  assert.deepEqual(harness.storage.calls.at(-1), {
     name: "rename",
     args: ["/data/SongPackages/a.zip", "b.zip", false],
   });
@@ -773,17 +776,17 @@ test("reviewers may only browse and modify files inside /SongPackages", async (t
     payload: { srcDir: "/SongPackages", dstDir: "/SongPackages/sub", names: ["a.zip"] },
   });
   assert.equal(moveInside.statusCode, 200, moveInside.body);
-  assert.deepEqual(harness.openlist.calls.at(-1), {
+  assert.deepEqual(harness.storage.calls.at(-1), {
     name: "move",
     args: [
       "/data/SongPackages",
       "/data/SongPackages/sub",
       ["a.zip"],
-      { overwrite: false, skipExisting: false, merge: false, taskTimeoutMs: 1000 },
+      { overwrite: false, skipExisting: false, merge: false },
     ],
   });
 
-  harness.openlist.info = { name: "sub", size: 0, is_dir: true };
+  harness.storage.info = { name: "sub", size: 0, is_dir: true };
   const removeDirectory = await harness.app.inject({
     method: "POST",
     url: "/api/admin/cloud/remove",
@@ -792,7 +795,7 @@ test("reviewers may only browse and modify files inside /SongPackages", async (t
   });
   assert.equal(removeDirectory.statusCode, 403);
 
-  harness.openlist.info = { name: "a.zip", size: 3, is_dir: false };
+  harness.storage.info = { name: "a.zip", size: 3, is_dir: false };
   const removeFile = await harness.app.inject({
     method: "POST",
     url: "/api/admin/cloud/remove",
@@ -809,12 +812,12 @@ test("reviewers may only browse and modify files inside /SongPackages", async (t
   assert.equal(superAdminList.statusCode, 200, superAdminList.body);
 });
 
-test("OpenList errors keep their upstream status", async (t) => {
+test("storage errors keep their upstream status", async (t) => {
   const harness = await createHarness();
   t.after(() => harness.close());
   const headers = auth(harness.admin.token);
 
-  harness.openlist.error = new OpenListError("OpenList rejected /api/fs/mkdir: no permission", 403);
+  harness.storage.error = new StorageError("storage rejected mkdir: no permission", 403);
   const forbidden = await harness.app.inject({
     method: "POST",
     url: "/api/admin/cloud/mkdir",
@@ -822,10 +825,10 @@ test("OpenList errors keep their upstream status", async (t) => {
     payload: { parent: "/music", name: "new" },
   });
   assert.equal(forbidden.statusCode, 403);
-  assert.equal((forbidden.json() as { error: string }).error, "openlist_error");
+  assert.equal((forbidden.json() as { error: string }).error, "storage_error");
 
-  harness.openlist.error = null;
-  harness.openlist.info = null;
+  harness.storage.error = null;
+  harness.storage.info = null;
   const missing = await harness.app.inject({
     method: "GET",
     url: "/api/admin/cloud/info?path=/music/missing.zip",

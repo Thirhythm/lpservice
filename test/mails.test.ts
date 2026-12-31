@@ -6,6 +6,7 @@ import path from "node:path";
 import test from "node:test";
 import { AccountService } from "../src/accounts.js";
 import { buildApp } from "../src/app.js";
+import { ChartRegistry } from "../src/chart-registry.js";
 import { ChartService } from "../src/charts.js";
 import { CloudService } from "../src/cloud.js";
 import type { Config } from "../src/config.js";
@@ -17,7 +18,7 @@ import { Sha256Service } from "../src/sha256.js";
 import { ALLOWED_EMAIL_DOMAINS } from "../src/validation.js";
 import { VerificationService } from "../src/verification.js";
 import { fakeMail } from "./fake-mail.js";
-import { FakeOpenList } from "./fake-openlist.js";
+import { FakeStorage } from "./fake-storage.js";
 import { installDefaultApiKey } from "./test-api-key.js";
 
 const API_KEY = "test-key-0123456789abcdef0123456789abcdef";
@@ -35,10 +36,14 @@ async function createHarness(options: HarnessOptions = {}) {
     port: 3000,
     host: "127.0.0.1",
     apiKey: API_KEY,
-    openlist: {
-      baseUrl: "http://127.0.0.1:5244",
+    storage: {
+      namespace: "tester",
+      bucket: "lpserver",
+      accessKeyId: "HFAK-test",
+      secretAccessKey: "secret",
+      endpoint: "https://tester.s3.hf.co",
+      region: "us-east-1",
       basePath: "/",
-      localRoot: tmpdir(),
       timeoutMs: 5000,
     },
     accounts: {
@@ -49,17 +54,17 @@ async function createHarness(options: HarnessOptions = {}) {
     },
     cloud: {
       uploadMaxBytes: 1024 * 1024,
-      taskTimeoutMs: 1000,
     },
     hashCachePath: path.join(tmpdir(), "lpserver-mail-test-cache.json"),
     sha256Concurrency: 1,
+    metricsDiskRoot: tmpdir(),
   };
 
+  const storage = new FakeStorage();
   const cache = new HashCache(config.hashCachePath);
   const sha256 = new Sha256Service({
     cache,
-    localRoot: config.openlist.localRoot,
-    basePath: "/",
+    storage,
     concurrency: 1,
   });
   const accounts = new AccountService({
@@ -78,24 +83,23 @@ async function createHarness(options: HarnessOptions = {}) {
     now: options.now,
   });
   const mails = new MailService({ db, now: options.now });
-  const openlist = new FakeOpenList();
+  const registry = new ChartRegistry({ db });
   const cloud = new CloudService({
-    openlist,
-    basePath: config.openlist.basePath,
+    storage,
+    basePath: config.storage.basePath,
     uploadMaxBytes: config.cloud.uploadMaxBytes,
-    taskTimeoutMs: config.cloud.taskTimeoutMs,
+    chartTracker: registry,
   });
   const charts = new ChartService({
-    openlist,
-    localRoot: config.openlist.localRoot,
-    basePath: config.openlist.basePath,
+    storage,
+    registry,
+    basePath: config.storage.basePath,
     uploadMaxBytes: config.cloud.uploadMaxBytes,
-    taskTimeoutMs: config.cloud.taskTimeoutMs,
   });
   const serviceState = new ServiceStateStore({ db });
   const app = await buildApp({
     config,
-    openlist,
+    storage,
     sha256,
     accounts,
     verification,
