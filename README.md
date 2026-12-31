@@ -1,4 +1,4 @@
-# lpserver
+# lpservice
 
 基于 HuggingFace Storage Buckets 的文件下载直链与 SHA256 校验 API。
 
@@ -133,7 +133,7 @@ curl http://127.0.0.1:3000/healthz
 | `HF_BUCKET_PREFIX` | 模块存储路径 | bucket 中的 key |
 | --- | --- | --- |
 | `/` | `/SongPackages/Sympathy` | `SongPackages/Sympathy/...` |
-| `/lpserver` | `/lpserver/SongPackages/Sympathy` | `lpserver/SongPackages/Sympathy/...` |
+| `/lpservice` | `/lpservice/SongPackages/Sympathy` | `lpservice/SongPackages/Sympathy/...` |
 
 bucket 没有真实目录，目录由对象 key 的前缀推导；空目录不会存在。
 
@@ -144,7 +144,7 @@ bucket 没有真实目录，目录由对象 key 的前缀推导；空目录不�
 1. `STORAGE_PUBLIC_URL`（显式配置时）
 2. 当前请求的域名与协议（默认），例如 `https://你的域名/d/...`
 
-链接中的 `/d/` 由本服务代理：服务端带 S3 签名向 bucket 读取对象并流式返回（支持 `Range` 断点续传），因此 bucket 可以保持私有。Nginx 需要把 `/d/` 反代到本服务（`deploy/nginx-lpserver.conf` 已包含该配置），反向代理需传递 `Host` 和 `X-Forwarded-Proto`。
+链接中的 `/d/` 由本服务代理：服务端带 S3 签名向 bucket 读取对象并流式返回（支持 `Range` 断点续传），因此 bucket 可以保持私有。Nginx 需要把 `/d/` 反代到本服务（`deploy/nginx-lpservice.conf` 已包含该配置），反向代理需传递 `Host` 和 `X-Forwarded-Proto`。
 
 `/d/` 下载链接本身不经过本服务鉴权，任何人（包括未登录的客户端用户）拿到链接即可下载；获取链接的接口仍按[鉴权](#鉴权)规则校验 API Key。
 
@@ -263,7 +263,7 @@ LuoPulse Adornment Console 地址：`https://<你的域名>/dashboard`
 
 ## API 说明
 
-端点: https://lpserver.thirhythm.top
+端点: https://lpservice.thirhythm.top
 
 以下示例为简洁起见默认省略 `X-API-Key`；除登录、注册、找回密码等公开鉴权接口外，其余请求都需要携带。`user` 调用自身账户接口时可只带 `Authorization`，调用邮件等其他接口时请同时提供 `X-API-Key`。
 
@@ -1060,13 +1060,13 @@ Authorization: Bearer <reviewer/admin/superadmin token>
 {
   "system": {
     "sampledAt": "2026-11-22T13:00:00.100Z",
-    "hostname": "lpserver",
+    "hostname": "lpservice",
     "platform": "linux",
     "arch": "x64",
     "uptimeSeconds": 86400,
     "cpu": {"usagePercent": 12.5, "cores": 4},
     "memory": {"totalBytes": 8589934592, "usedBytes": 4294967296, "freeBytes": 4294967296, "usagePercent": 50},
-    "disk": {"path": "/opt/lpserver/data", "totalBytes": 107374182400, "usedBytes": 53687091200, "availableBytes": 53687091200, "usagePercent": 50},
+    "disk": {"path": "/opt/lpservice/data", "totalBytes": 107374182400, "usedBytes": 53687091200, "availableBytes": 53687091200, "usagePercent": 50},
     "load": {"one": 0.42, "five": 0.5, "fifteen": 0.6}
   }
 }
@@ -1236,7 +1236,7 @@ SHA256_CONCURRENCY=2
 
 - 首次请求需要从 bucket 下载全部未缓存对象，大文件或对象较多时耗时较长。
 - 服务已关闭 Node 的请求超时；Nginx 示例配置将读写超时设为 1800 秒。如果文件特别大，可继续调大。
-- 缓存目录必须可写；systemd 配置假设为 `/opt/lpserver/data`。
+- 缓存目录必须可写；systemd 配置假设为 `/opt/lpservice/data`。
 
 ## 下载链接说明
 
@@ -1251,7 +1251,7 @@ SHA256_CONCURRENCY=2
 
 以下步骤假设：
 
-- 项目部署在 `/opt/lpserver`
+- 项目部署在 `/opt/lpservice`
 - 服务用户为 `user000`
 - Node 位于 `/usr/bin/node`
 - 服务器可访问 `https://<namespace>.s3.hf.co`
@@ -1261,11 +1261,11 @@ SHA256_CONCURRENCY=2
 ### 1. 构建
 
 ```bash
-cd /opt/lpserver
+cd /opt/lpservice
 npm ci
 npm run build
 mkdir -p data
-chown -R user000:user000 /opt/lpserver
+chown -R user000:user000 /opt/lpservice
 ```
 
 管理后台静态文件位于 `public/dashboard/`，服务按 `dist/index.js` 的同级目录 `../public/dashboard` 查找资源。部署时请保留整个项目目录（至少同时保留 `dist/` 和 `public/`），不要只复制 `dist/`。
@@ -1273,38 +1273,38 @@ chown -R user000:user000 /opt/lpserver
 确认服务用户可写 `data` 目录（SQLite 数据库与 SHA256 缓存）：
 
 ```bash
-sudo -u user000 test -w /opt/lpserver/data && echo writable
+sudo -u user000 test -w /opt/lpservice/data && echo writable
 ```
 
 ### 2. 配置
 
-编辑 `/opt/lpserver/.env`，填写 `HF_BUCKET_NAMESPACE`、`HF_BUCKET_NAME`、`HF_S3_ACCESS_KEY_ID`、`HF_S3_SECRET_ACCESS_KEY`，并按需设置 `HF_BUCKET_PREFIX` 与 `STORAGE_PUBLIC_URL`。
+编辑 `/opt/lpservice/.env`，填写 `HF_BUCKET_NAMESPACE`、`HF_BUCKET_NAME`、`HF_S3_ACCESS_KEY_ID`、`HF_S3_SECRET_ACCESS_KEY`，并按需设置 `HF_BUCKET_PREFIX` 与 `STORAGE_PUBLIC_URL`。
 
 建议收紧配置文件权限：
 
 ```bash
-chmod 600 /opt/lpserver/.env
+chmod 600 /opt/lpservice/.env
 ```
 
 ### 3. systemd
 
 ```bash
-cp deploy/lpserver.service /etc/systemd/system/lpserver.service
+cp deploy/lpservice.service /etc/systemd/system/lpservice.service
 systemctl daemon-reload
-systemctl enable --now lpserver
-systemctl status lpserver
+systemctl enable --now lpservice
+systemctl status lpservice
 ```
 
 查看日志：
 
 ```bash
-journalctl -u lpserver -f
+journalctl -u lpservice -f
 ```
 
 ### 4. Nginx
 
 ```bash
-cp deploy/nginx-lpserver.conf /etc/nginx/conf.d/lpserver.conf
+cp deploy/nginx-lpservice.conf /etc/nginx/conf.d/lpservice.conf
 nginx -t
 systemctl reload nginx
 ```
@@ -1368,7 +1368,7 @@ npm -v
 which node
 ```
 
-5. 如果 `which node` 不是 `/usr/bin/node`，把 `deploy/lpserver.service` 中的 `ExecStart` 改成实际路径。
+5. 如果 `which node` 不是 `/usr/bin/node`，把 `deploy/lpservice.service` 中的 `ExecStart` 改成实际路径。
 6. 之后按上一节完成构建与 systemd 配置。
 
 不建议用 nvm 安装后再配 systemd：nvm 的 Node 只对当前 shell 生效，systemd 默认找不到。若坚持使用 nvm，需要在 unit 中写 Node 的绝对路径并显式设置环境变量。
@@ -1382,13 +1382,13 @@ which node
 - 启动命令示例：`npm ci && npm run build && node dist/index.js`
 - 需要持久化 `data` 目录（SQLite 数据库与 SHA256 缓存）以及 `.env` 配置。
 - 容器需要能访问外网 `https://<namespace>.s3.hf.co`；如使用代理，请配置容器环境变量。
-- 该方式不使用 systemd，由 1Panel 管理容器，`deploy/lpserver.service` 不再适用。
+- 该方式不使用 systemd，由 1Panel 管理容器，`deploy/lpservice.service` 不再适用。
 
 本项目推荐方式一：systemd 部署更简单，且 SQLite 与缓存文件直接落在宿主机 `data/` 目录。
 
 #### 在 1Panel 中配置反向代理
 
-1Panel 的 OpenResty 配置由面板统一管理。不要把 `deploy/nginx-lpserver.conf` 直接复制到 `/etc/nginx/conf.d/`，该目录可能不在 1Panel OpenResty 的 include 路径中。
+1Panel 的 OpenResty 配置由面板统一管理。不要把 `deploy/nginx-lpservice.conf` 直接复制到 `/etc/nginx/conf.d/`，该目录可能不在 1Panel OpenResty 的 include 路径中。
 
 推荐步骤：
 
@@ -1400,9 +1400,9 @@ which node
 
 说明：
 
-- 通过 IP 访问出现 OpenResty 的 404，通常是没有匹配到站点（`server_name` 不匹配），不是 lpserver 返回的。
+- 通过 IP 访问出现 OpenResty 的 404，通常是没有匹配到站点（`server_name` 不匹配），不是 lpservice 返回的。
 - 如果使用域名，可以用 `curl -H "Host: 你的域名" http://服务器IP/healthz` 测试。
-- 如果改成反向代理后出现 502，说明 OpenResty 无法访问 `127.0.0.1:3000`。确认 lpserver 正在监听，并检查 OpenResty 是否为容器网络；容器内访问宿主机可用 `host.docker.internal` 或宿主机网关地址。
+- 如果改成反向代理后出现 502，说明 OpenResty 无法访问 `127.0.0.1:3000`。确认 lpservice 正在监听，并检查 OpenResty 是否为容器网络；容器内访问宿主机可用 `host.docker.internal` 或宿主机网关地址。
 - 反向代理的超时时间需要在 1Panel 站点配置中调大，否则首次 SHA256 计算可能被截断。
 
 ## 运维
@@ -1413,27 +1413,27 @@ which node
 2. 重启服务：
 
 ```bash
-systemctl restart lpserver
+systemctl restart lpservice
 ```
 
 3. 通知所有客户端更新 Key；管理后台使用管理账户登录，无需更新 Key。
 
 ### 备份账户数据库
 
-账户数据保存在 `ACCOUNT_DB_PATH`（默认 `/opt/lpserver/data/accounts.db`）。SQLite 使用 WAL 模式，复制前建议先停止服务：
+账户数据保存在 `ACCOUNT_DB_PATH`（默认 `/opt/lpservice/data/accounts.db`）。SQLite 使用 WAL 模式，复制前建议先停止服务：
 
 ```bash
-systemctl stop lpserver
-cp /opt/lpserver/data/accounts.db* /path/to/backup/
-systemctl start lpserver
+systemctl stop lpservice
+cp /opt/lpservice/data/accounts.db* /path/to/backup/
+systemctl start lpservice
 ```
 
 ### 清空 SHA256 缓存
 
 ```bash
-systemctl stop lpserver
-rm -f /opt/lpserver/data/hash-cache.json
-systemctl start lpserver
+systemctl stop lpservice
+rm -f /opt/lpservice/data/hash-cache.json
+systemctl start lpservice
 ```
 
 下次请求会重新计算并生成缓存。也可以在服务运行时只删除单个条目，但需要先停止服务避免覆盖。
@@ -1441,10 +1441,10 @@ systemctl start lpserver
 ### 更新代码
 
 ```bash
-cd /opt/lpserver
+cd /opt/lpservice
 npm ci
 npm run build
-systemctl restart lpserver
+systemctl restart lpservice
 ```
 
 ## 新增模块
@@ -1463,7 +1463,7 @@ export const MODULES = {
 
 ```bash
 npm run build
-systemctl restart lpserver
+systemctl restart lpservice
 ```
 
 之后即可调用：
@@ -1528,14 +1528,14 @@ curl -v -H "X-API-Key: $API_KEY" ...
 检查 bucket 中是否存在对应对象：
 
 - `HF_BUCKET_PREFIX=/` 时，对象 key 应以 `SongPackages/Sympathy/` 开头。
-- 如果设置了 `HF_BUCKET_PREFIX=/lpserver`，对象 key 应以 `lpserver/SongPackages/Sympathy/` 开头。
+- 如果设置了 `HF_BUCKET_PREFIX=/lpservice`，对象 key 应以 `lpservice/SongPackages/Sympathy/` 开头。
 
 ### 下载链接是 127.0.0.1 或内网地址
 
 服务默认用访问请求的域名生成下载链接。如果仍看到内网地址，按顺序检查：
 
 1. 反向代理是否传递了 `Host` 和 `X-Forwarded-Proto`，且 `trustProxy` 生效（本服务默认开启）。
-2. Nginx 是否配置了 `/d/` 反代到本服务（见 `deploy/nginx-lpserver.conf`）；未配置会让下载链接 404。
+2. Nginx 是否配置了 `/d/` 反代到本服务（见 `deploy/nginx-lpservice.conf`）；未配置会让下载链接 404。
 3. 如需让链接固定指向对外域名，设置：
 
 ```dotenv
@@ -1568,7 +1568,7 @@ STORAGE_PUBLIC_URL=https://你的API域名
 说明 `.env` 中的 `API_KEY` 为空、仍是 `.env.example` 的占位符 `replace-with-64-hex-chars`，或长度不足 32 字符。
 
 ```bash
-cd /opt/lpserver
+cd /opt/lpservice
 KEY=$(node -e "console.log(require('node:crypto').randomBytes(32).toString('hex'))")
 sed -i "s|^API_KEY=.*|API_KEY=$KEY|" .env
 grep '^API_KEY=' .env | awk -F= '{print "API_KEY length:", length($2)}'

@@ -149,7 +149,7 @@ export function createAccountGuard(
     if (!token || !user) {
       await reply
         .code(401)
-        .header("WWW-Authenticate", 'Bearer realm="lpserver"')
+        .header("WWW-Authenticate", 'Bearer realm="lpservice"')
         .send({ error: "unauthorized", message: "missing or invalid account token" });
       return;
     }

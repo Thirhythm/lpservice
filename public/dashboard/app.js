@@ -18,7 +18,7 @@ import { renderMaintenance } from "./views/maintenance.js";
 import { renderOverview } from "./views/overview.js";
 import { renderUsers } from "./views/users.js";
 
-const TOKEN_KEY = "lpserver.dashboard.token";
+const TOKEN_KEY = "lpservice.dashboard.token";
 const MANAGER_ROLES = ["superadmin", "admin", "reviewer"];
 const ALL_ROLES = ["superadmin", "admin", "reviewer", "user"];
 

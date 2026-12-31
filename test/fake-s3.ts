@@ -22,7 +22,7 @@ export interface FakeS3 {
   close(): Promise<void>;
 }
 
-export async function startFakeS3(bucket = "lpserver"): Promise<FakeS3> {
+export async function startFakeS3(bucket = "lpservice"): Promise<FakeS3> {
   const objects = new Map<string, FakeS3Object>();
   const uploads = new Map<string, Map<number, Buffer>>();
   const requests: RecordedS3Request[] = [];

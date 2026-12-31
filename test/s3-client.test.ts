@@ -18,7 +18,7 @@ function clientFor(baseUrl: string, fetchImpl: typeof fetch = fetch): S3Client {
   return new S3Client({
     endpoint: baseUrl,
     region: "us-east-1",
-    bucket: "lpserver",
+    bucket: "lpservice",
     accessKeyId: "HFAK-TEST",
     secretAccessKey: "secret",
     timeoutMs: 5000,
@@ -38,7 +38,7 @@ test("requests are signed with AWS Signature Version 4", async () => {
   const client = new S3Client({
     endpoint: "https://tester.s3.hf.co",
     region: "us-east-1",
-    bucket: "lpserver",
+    bucket: "lpservice",
     accessKeyId: "HFAK-TEST",
     secretAccessKey: "secret",
     timeoutMs: 5000,
@@ -48,12 +48,12 @@ test("requests are signed with AWS Signature Version 4", async () => {
 
   const response = await client.getObject("dir/my file.txt", { range: "bytes=0-4" });
   assert.equal(await response.text(), "hello");
-  assert.equal(capturedUrl, "https://tester.s3.hf.co/lpserver/dir/my%20file.txt");
+  assert.equal(capturedUrl, "https://tester.s3.hf.co/lpservice/dir/my%20file.txt");
 
   const emptyHash = sha256("");
   const canonicalRequest = [
     "GET",
-    "/lpserver/dir/my%20file.txt",
+    "/lpservice/dir/my%20file.txt",
     "",
     `host:tester.s3.hf.co\nrange:bytes=0-4\nx-amz-content-sha256:${emptyHash}\nx-amz-date:20260101T000000Z\n`,
     "host;range;x-amz-content-sha256;x-amz-date",
@@ -112,7 +112,7 @@ test("listObjectsV2 encodes query parameters and parses paginated XML", async ()
   });
 
   const parsed = new URL(capturedUrl);
-  assert.equal(parsed.pathname, "/lpserver");
+  assert.equal(parsed.pathname, "/lpservice");
   assert.equal(parsed.searchParams.get("list-type"), "2");
   assert.equal(parsed.searchParams.get("prefix"), "dir/a & b/");
   assert.equal(parsed.searchParams.get("delimiter"), "/");
@@ -127,7 +127,7 @@ test("listObjectsV2 encodes query parameters and parses paginated XML", async ()
 });
 
 test("object operations round-trip against an S3-compatible endpoint", async (t) => {
-  const s3 = await startFakeS3("lpserver");
+  const s3 = await startFakeS3("lpservice");
   t.after(() => s3.close());
   const client = clientFor(s3.baseUrl);
 

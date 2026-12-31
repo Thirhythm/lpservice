@@ -65,7 +65,7 @@ CREATE TABLE mail_states (
 `;
 
 test("a v2 database is migrated to the superadmin schema", async (t) => {
-  const directory = await mkdtemp(path.join(tmpdir(), "lpserver-migrate-"));
+  const directory = await mkdtemp(path.join(tmpdir(), "lpservice-migrate-"));
   const dbPath = path.join(directory, "accounts.db");
   const timestamp = "2026-01-01T00:00:00.000Z";
 
@@ -149,7 +149,7 @@ test("a v2 database is migrated to the superadmin schema", async (t) => {
 });
 
 test("a v3 database gains the banned_until column", async (t) => {
-  const directory = await mkdtemp(path.join(tmpdir(), "lpserver-migrate-v3-"));
+  const directory = await mkdtemp(path.join(tmpdir(), "lpservice-migrate-v3-"));
   const dbPath = path.join(directory, "accounts.db");
   const timestamp = "2026-01-01T00:00:00.000Z";
 
@@ -194,7 +194,7 @@ test("a v3 database gains the banned_until column", async (t) => {
 });
 
 test("a v5 verification table accepts email-change codes", async (t) => {
-  const directory = await mkdtemp(path.join(tmpdir(), "lpserver-db-"));
+  const directory = await mkdtemp(path.join(tmpdir(), "lpservice-db-"));
   const dbPath = path.join(directory, "accounts.db");
 
   const legacy = new DatabaseSync(dbPath);

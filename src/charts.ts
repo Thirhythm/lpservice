@@ -132,7 +132,7 @@ export class ChartService {
     const pending = this.rootByName("Pending");
     let tempDirectory: string | undefined;
     try {
-      tempDirectory = await mkdtemp(path.join(tmpdir(), "lpserver-chart-"));
+      tempDirectory = await mkdtemp(path.join(tmpdir(), "lpservice-chart-"));
       const tempFile = path.join(tempDirectory, "package.lpz");
       const received = await writeUpload(params.source, tempFile, this.uploadMaxBytes);
       if (received !== length) {

@@ -159,14 +159,14 @@ interface HarnessOptions {
 
 async function createHarness(options: HarnessOptions = {}) {
   const db = openDatabase(":memory:");
-  const cachePath = path.join(tmpdir(), `lpserver-cloud-cache-${process.pid}-${Math.random()}.json`);
+  const cachePath = path.join(tmpdir(), `lpservice-cloud-cache-${process.pid}-${Math.random()}.json`);
   const config: Config = {
     port: 3000,
     host: "127.0.0.1",
     apiKey: API_KEY,
     storage: {
       namespace: "tester",
-      bucket: "lpserver",
+      bucket: "lpservice",
       accessKeyId: "HFAK-test",
       secretAccessKey: "secret",
       endpoint: "https://tester.s3.hf.co",

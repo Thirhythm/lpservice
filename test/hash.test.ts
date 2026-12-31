@@ -8,7 +8,7 @@ import { HashCache } from "../src/hash.js";
 const HELLO_SHA256 = "b94d27b9934d3e08a52e52d7da7dabfac484efe37a5380ee9088f7ace2efcde9";
 
 test("HashCache invalidates entries when size or modified time changes", async () => {
-  const directory = await mkdtemp(path.join(tmpdir(), "lpserver-cache-"));
+  const directory = await mkdtemp(path.join(tmpdir(), "lpservice-cache-"));
   const cachePath = path.join(directory, "nested", "hash-cache.json");
   const cache = new HashCache(cachePath);
 
@@ -35,7 +35,7 @@ test("HashCache invalidates entries when size or modified time changes", async (
 });
 
 test("HashCache prunes files that disappeared from a module", async () => {
-  const directory = await mkdtemp(path.join(tmpdir(), "lpserver-prune-"));
+  const directory = await mkdtemp(path.join(tmpdir(), "lpservice-prune-"));
   const cache = new HashCache(path.join(directory, "hash-cache.json"));
   cache.set("/SongPackages/Sympathy/a.zip", 1, "m1", HELLO_SHA256);
   cache.set("/SongPackages/Sympathy/b.zip", 2, "m2", HELLO_SHA256);

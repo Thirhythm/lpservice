@@ -38,7 +38,7 @@ async function createHarness(options: HarnessOptions = {}) {
     apiKey: API_KEY,
     storage: {
       namespace: "tester",
-      bucket: "lpserver",
+      bucket: "lpservice",
       accessKeyId: "HFAK-test",
       secretAccessKey: "secret",
       endpoint: "https://tester.s3.hf.co",
@@ -55,7 +55,7 @@ async function createHarness(options: HarnessOptions = {}) {
     cloud: {
       uploadMaxBytes: 1024 * 1024,
     },
-    hashCachePath: path.join(tmpdir(), "lpserver-mail-test-cache.json"),
+    hashCachePath: path.join(tmpdir(), "lpservice-mail-test-cache.json"),
     sha256Concurrency: 1,
     metricsDiskRoot: tmpdir(),
   };

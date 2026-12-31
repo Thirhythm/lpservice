@@ -436,7 +436,7 @@ export class HfBucketStorage implements StorageBackend {
     length: number,
     signal?: AbortSignal,
   ): Promise<void> {
-    const tempDirectory = await mkdtemp(path.join(tmpdir(), "lpserver-mpu-"));
+    const tempDirectory = await mkdtemp(path.join(tmpdir(), "lpservice-mpu-"));
     let uploadId: string | undefined;
     let completed = false;
     try {

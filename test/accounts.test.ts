@@ -32,7 +32,7 @@ interface HarnessOptions {
 }
 
 async function createHarness(options: HarnessOptions = {}) {
-  const directory = await mkdtemp(path.join(tmpdir(), "lpserver-accounts-"));
+  const directory = await mkdtemp(path.join(tmpdir(), "lpservice-accounts-"));
   const cachePath = path.join(directory, "data", "hash-cache.json");
 
   const adminEmails = new Set((options.adminEmails ?? []).map((email) => email.toLowerCase()));
@@ -45,7 +45,7 @@ async function createHarness(options: HarnessOptions = {}) {
     apiKey: API_KEY,
     storage: {
       namespace: "tester",
-      bucket: "lpserver",
+      bucket: "lpservice",
       accessKeyId: "HFAK-test",
       secretAccessKey: "secret",
       endpoint: "https://tester.s3.hf.co",
